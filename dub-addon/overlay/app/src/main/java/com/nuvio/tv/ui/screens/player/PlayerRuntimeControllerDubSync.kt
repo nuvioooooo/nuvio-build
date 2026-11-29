@@ -8,17 +8,20 @@ import android.util.Log
 import android.widget.Toast
 import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.source.MediaSource
 import com.nuvio.tv.core.dub.DubAudioProbe
 import com.nuvio.tv.core.dub.DubAutoSettings
 import com.nuvio.tv.core.dub.DubSpeed
 import com.nuvio.tv.core.dub.DubStretch
 import com.nuvio.tv.core.dub.DubSyncAnalyzer
+import com.nuvio.tv.core.dub.DubSyncPlan
 import com.nuvio.tv.core.dub.ProbeCapture
 import com.nuvio.tv.domain.model.ExternalAudio
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -26,30 +29,15 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 private const val DUB_SYNC_TAG = "DubSync"
-
-/**
- * Length of one stretch. Short on purpose: the cost is the download of the original, and many
- * short stretches spread over the film are worth more than a few long ones.
- */
-private const val SYNC_WINDOW_MS = 15_000L
-
-/** Never more stretches than this, however long it takes (each one is a separate chance). */
-private const val SYNC_MAX_WINDOWS = 8
-
-/**
- * Where the stretches are, as fractions of the duration, in the order they are used: any prefix of
- * this list is already spread over the film. Intro and end credits are avoided.
- */
-private val SYNC_FRACTIONS = doubleArrayOf(0.30, 0.60, 0.45, 0.75, 0.20, 0.52, 0.68, 0.38)
-
-private const val SYNC_MIN_START_MS = 60_000L
-private const val SYNC_END_MARGIN_MS = 60_000L
-private const val SYNC_MIN_DURATION_MS = 8 * 60_000L
 
 /**
  * After this many readable windows without ANY decodable original audio (TrueHD/DTS-HD without a
@@ -57,21 +45,33 @@ private const val SYNC_MIN_DURATION_MS = 8 * 60_000L
  */
 private const val AUDIO_GIVE_UP_WINDOWS = 2
 
-/** A window that takes longer than this is given up on (slow source, stalled download). */
-private const val SYNC_WINDOW_TIMEOUT_MS = 30_000L
+// What is read and where is in DubSyncPlan (30 s windows, or 2 min blocks on long films). The dub side
+// of every stretch is read maxLag frames earlier and 2 * maxLag frames longer than the original side
+// (the searched shift range, +-15 s, or +-60 s in the wide attempt): the dub is a small audio file, so
+// the extra audio is cheap, while the original (the heavy one) stays as short as the window/block.
 
-/**
- * The dub side of a window is read this much earlier and this much longer on each side than the
- * original's (the searched shift range, +-15 s): the dub is a small audio file, so the extra
- * 30 s are cheap, while the original (the heavy one) stays at [SYNC_WINDOW_MS].
- */
-private val SYNC_DUB_MARGIN_MS: Long = DubSyncAnalyzer.MAX_LAG.toLong() * DubSyncAnalyzer.FRAME_MS
+/** A window of the original that takes longer than this is given up on (slow source, stalled download). */
+private const val SYNC_WINDOW_TIMEOUT_MS = 60_000L
 
-/** The dub window is 3x longer (30 s of extra audio), so it gets a little more time. */
-private const val SYNC_DUB_TIMEOUT_MS = 40_000L
+/** The dub window is 3x longer (60 s: +-15 s of margin around 30 s), so it gets a little more time. */
+private const val SYNC_DUB_TIMEOUT_MS = 60_000L
+
+/** Wide attempt: the dub window is 150 s long (+-60 s of margin). */
+private const val SYNC_DUB_TIMEOUT_WIDE_MS = 90_000L
+
+/** A 2 min block of the original is read at 8x speed; the download is what takes time. */
+private const val BLOCK_TIMEOUT_MS = 150_000L
+private const val BLOCK_DUB_TIMEOUT_MS = 90_000L
+private const val BLOCK_DUB_TIMEOUT_WIDE_MS = 150_000L
 
 /** How long the first window may wait for the dub's length (a tiny header read, normally done long before). */
 private const val SPEED_CHECK_WAIT_MS = 6_000L
+
+/** The ratio is refined at most this many times per chain of runs (the measured slope is used each time). */
+private const val MAX_REFINE_ROUNDS = 3
+
+/** A drift result is stable when its lag at the start and the end of the film stays within this many ms. */
+private const val DRIFT_STABLE_TOL_MS = 200
 
 /** A shift smaller than this is below what people notice; leave the delay alone. */
 private const val SYNC_IGNORE_BELOW_MS = 40
@@ -166,16 +166,12 @@ internal fun PlayerRuntimeController.syncMemoryKey(audio: ExternalAudio): String
         audio.sourceId ?: audio.url.substringBefore('#').substringBefore('?')
     ).joinToString("|")
 
-private fun windowStarts(durationMs: Long): List<Long> {
-    val last = durationMs - SYNC_END_MARGIN_MS - SYNC_WINDOW_MS
-    return SYNC_FRACTIONS.take(SYNC_MAX_WINDOWS).map {
-        (durationMs * it).toLong().coerceIn(SYNC_MIN_START_MS, maxOf(SYNC_MIN_START_MS, last))
-    }
-}
-
 private class SyncOutcome(
     val result: DubSyncAnalyzer.Result,
+    /** Windows (or trusted blocks) the result is based on. */
     val windowsUsed: Int,
+    /** False when not a single stretch of the sources could be read. */
+    val readAny: Boolean,
     val elapsedMs: Long,
     /** Set when the first window already showed a known speed difference: the rest was skipped. */
     val earlyRatio: Double? = null,
@@ -183,22 +179,321 @@ private class SyncOutcome(
     val videoDurationMs: Long = -1L
 )
 
+/**
+ * Reads stretches of the original and of the dub for one measurement run. [stretch] = how the dub is
+ * read (its own time, put back on the film's time grid; 1.0 = not stretched), [maxLag] = the searched
+ * shift range in frames ([DubSyncAnalyzer.MAX_LAG] or [DubSyncAnalyzer.WIDE_MAX_LAG]).
+ */
+private class SyncProbe(
+    private val context: Context,
+    private val newOriginal: () -> MediaSource,
+    private val newDub: () -> MediaSource?,
+    val stretch: Double,
+    val maxLag: Int
+) {
+    private val marginMs: Long = maxLag.toLong() * DubSyncAnalyzer.FRAME_MS
+    private val wide: Boolean = maxLag > DubSyncAnalyzer.MAX_LAG
+
+    /** New MediaSource per probe; no cache key so nothing lands in the media cache, no side-loaded subtitles. */
+    suspend fun original(startMs: Long, lengthMs: Long, withCues: Boolean): ProbeCapture? =
+        DubAudioProbe.capture(
+            context = context,
+            source = newOriginal(),
+            startMs = startMs,
+            lengthMs = lengthMs,
+            withCues = withCues,
+            timeoutMs = if (lengthMs > DubSyncPlan.WINDOW_MS) BLOCK_TIMEOUT_MS else SYNC_WINDOW_TIMEOUT_MS
+        )
+
+    /** The dub for the film stretch [startMs, startMs + lengthMs) plus the margin on both sides, on the film's time grid. */
+    suspend fun dub(startMs: Long, lengthMs: Long): ProbeCapture? {
+        val source = newDub() ?: return null
+        val filmLengthMs = lengthMs + 2 * marginMs
+        val timeout = if (lengthMs > DubSyncPlan.WINDOW_MS) {
+            if (wide) BLOCK_DUB_TIMEOUT_WIDE_MS else BLOCK_DUB_TIMEOUT_MS
+        } else {
+            if (wide) SYNC_DUB_TIMEOUT_WIDE_MS else SYNC_DUB_TIMEOUT_MS
+        }
+        return DubAudioProbe.capture(
+            context,
+            source,
+            DubStretch.dubStartMs(startMs - marginMs, stretch),
+            DubStretch.dubLengthMs(filmLengthMs, stretch),
+            timeoutMs = timeout
+        )?.let { DubStretch.toFilmTime(it, stretch, (filmLengthMs / DubSyncAnalyzer.FRAME_MS).toInt()) }
+    }
+}
+
+/**
+ * Window mode: up to [DubSyncPlan.MAX_WINDOWS] windows, audio first, subtitles only as a fallback,
+ * stopped early once the result is stable (see [DubSyncPlan.EarlyStop]). [dubLengthJob] != null: the dub's
+ * length is compared with the video's after the first window (a known speed difference ends the run at once).
+ */
+private suspend fun measureWindows(
+    probe: SyncProbe,
+    durationMs: Long,
+    dubLengthJob: Deferred<Long?>?,
+    startedAt: Long
+): SyncOutcome = coroutineScope {
+    val starts = DubSyncPlan.windowStarts(durationMs)
+    val trace: (String) -> Unit = { Log.i(DUB_SYNC_TAG, it) }
+    val cache = DubSyncAnalyzer.CurveCache(probe.maxLag)
+    // The dub is a small audio file: its next window is read while the heavy original one is running.
+    val dubJobs = HashMap<Int, Deferred<ProbeCapture?>>()
+    fun dubWindow(i: Int): Deferred<ProbeCapture?> = dubJobs.getOrPut(i) {
+        async { probe.dub(starts[i], DubSyncPlan.WINDOW_MS) }
+    }
+
+    val windows = ArrayList<Pair<ProbeCapture, ProbeCapture>>()
+    // Film position (centre of the stretch) of each entry of [windows]: a drift needs it.
+    val positions = ArrayList<Long>()
+    var failed = 0
+    var best: DubSyncAnalyzer.Result? = null
+    // True once it is clear the original's audio cannot be used: only the subtitles are tried then.
+    var audioSkipped = false
+    var last: DubSyncAnalyzer.Result = DubSyncAnalyzer.Result.Unreliable("yeterli ses penceresi yok")
+    var earlyRatio: Double? = null
+    var videoDurationMs = -1L
+    val stopOk = DubSyncPlan.EarlyStop()
+    val stopDriftStart = DubSyncPlan.EarlyStop(DRIFT_STABLE_TOL_MS)
+    val stopDriftEnd = DubSyncPlan.EarlyStop(DRIFT_STABLE_TOL_MS)
+
+    for (i in starts.indices) {
+        val original = async { probe.original(starts[i], DubSyncPlan.WINDOW_MS, withCues = true) }
+        // On the first window of a speed check, the dub's length (already being read) is waited for first,
+        // while the original downloads, so a known speed difference costs no dub window at all.
+        var dubLen: Long? = null
+        if (dubLengthJob != null && i == 0) {
+            dubLen = withTimeoutOrNull(SPEED_CHECK_WAIT_MS) { dubLengthJob.await() }
+        }
+        dubWindow(i)
+        if (i + 1 < starts.size) dubWindow(i + 1)
+        val o = original.await()
+        if (o != null && o.sourceDurationMs > 0L) videoDurationMs = o.sourceDurationMs
+        if (dubLengthJob != null && i == 0 && dubLen != null && o != null && o.sourceDurationMs > 0L) {
+            val known = DubSpeed.knownRatio(dubMs = dubLen, videoMs = o.sourceDurationMs)
+            if (known != null) {
+                earlyRatio = known
+                break
+            }
+        }
+        val d = dubWindow(i).await()
+        dubJobs.remove(i)
+
+        if (o != null && d != null) {
+            windows.add(o to d)
+            positions.add(starts[i] + DubSyncPlan.WINDOW_MS / 2)
+        } else {
+            failed++
+        }
+        Log.i(
+            DUB_SYNC_TAG,
+            "window ${i + 1}/${starts.size} at ${starts[i]}ms: ${if (o != null && d != null) "ok" else "failed"} " +
+                "origAudio=${o?.bands != null} embeddedSubtitle=${o?.cueActivity != null} dub=${d != null} " +
+                "elapsed=${SystemClock.elapsedRealtime() - startedAt}ms"
+        )
+
+        // Nothing readable at all: no point in trying further positions.
+        if (windows.isEmpty() && failed >= 2) break
+
+        // Audio first. Only when the original's audio is not decodable at all (and an embedded
+        // subtitle exists) the audio stage is skipped right away instead of waiting for more windows.
+        if (!audioSkipped && windows.size >= AUDIO_GIVE_UP_WINDOWS &&
+            windows.none { it.first.bands != null } && windows.any { it.first.cueActivity != null }
+        ) {
+            audioSkipped = true
+            Log.i(DUB_SYNC_TAG, "original audio not decodable, embedded subtitle present: skipping the audio stage")
+        }
+
+        if (windows.size >= DubSyncAnalyzer.MIN_WINDOWS) {
+            // While more windows are coming the audio gets its chance first: no subtitle fallback yet.
+            val subtitleOnly = audioSkipped
+            val snapshot = windows.toList()
+            val analyzed = withContext(Dispatchers.Default) {
+                DubSyncAnalyzer.analyze(
+                    snapshot, trace, positions.toList(),
+                    subtitleFallback = subtitleOnly, skipAudio = subtitleOnly,
+                    maxLag = probe.maxLag, cache = cache
+                )
+            }
+            last = analyzed
+            // Stop early: enough windows, spread over the film, and the same result several times in a row.
+            val videoMs = if (videoDurationMs > 0L) videoDurationMs else durationMs
+            val covered = DubSyncPlan.covers(positions, videoMs)
+            val ok = analyzed as? DubSyncAnalyzer.Result.Ok
+            val drift = analyzed as? DubSyncAnalyzer.Result.Drift
+            val okStable = stopOk.accept(ok?.lagMs, windows.size, covered)
+            val driftStartStable = stopDriftStart.accept(drift?.lagAtMs(0L), windows.size, covered)
+            val driftEndStable = stopDriftEnd.accept(drift?.lagAtMs(videoMs), windows.size, covered)
+            if (okStable || (driftStartStable && driftEndStable)) {
+                best = analyzed
+                break
+            }
+        }
+    }
+    // All windows are read and the audio gave nothing: now (and only now) the subtitles are tried,
+    // on the same windows (the cues were captured with them, nothing is downloaded again).
+    if (best == null && last is DubSyncAnalyzer.Result.Unreliable && !audioSkipped &&
+        windows.size >= DubSyncAnalyzer.MIN_WINDOWS
+    ) {
+        val snapshot = windows.toList()
+        last = withContext(Dispatchers.Default) {
+            DubSyncAnalyzer.analyze(
+                snapshot, trace, positions.toList(),
+                subtitleFallback = true, maxLag = probe.maxLag, cache = cache
+            )
+        }
+    }
+    // The prefetched dub window that is not needed any more.
+    coroutineContext[Job]?.children?.forEach { it.cancel() }
+
+    SyncOutcome(
+        result = best ?: last,
+        windowsUsed = windows.size,
+        readAny = windows.isNotEmpty(),
+        elapsedMs = SystemClock.elapsedRealtime() - startedAt,
+        earlyRatio = earlyRatio,
+        videoDurationMs = videoDurationMs
+    )
+}
+
+/**
+ * Block mode (long films): [DubSyncPlan.BLOCK_COUNT] blocks of [DubSyncPlan.BLOCK_MS] spread evenly over the
+ * film, [DubSyncPlan.BLOCK_PARALLEL] read at a time, each with its own lag. A block that fails or is weak
+ * is read again somewhere else in the same slice (up to [DubSyncPlan.BLOCK_ATTEMPTS] times).
+ * Audio only: without decodable original audio the result is Unreliable and the caller uses windows.
+ */
+private suspend fun measureBlocks(
+    probe: SyncProbe,
+    durationMs: Long,
+    dubLengthJob: Deferred<Long?>?,
+    startedAt: Long
+): SyncOutcome = coroutineScope {
+    val trace: (String) -> Unit = { Log.i(DUB_SYNC_TAG, it) }
+    val primaries = DubSyncPlan.blockStarts(durationMs)
+    val good = HashMap<Int, DubSyncAnalyzer.BlockPoint>()
+    val videoLength = AtomicLong(-1L)
+    val anyRead = AtomicBoolean(false)
+    val gate = Semaphore(DubSyncPlan.BLOCK_PARALLEL)
+
+    // One block: original and dub side by side. null = unusable (unreadable, no audio, peak on the range's edge).
+    suspend fun readBlock(st: Long): DubSyncAnalyzer.BlockPoint? = coroutineScope {
+        val original = async { probe.original(st, DubSyncPlan.BLOCK_MS, withCues = false) }
+        val dubCapture = async { probe.dub(st, DubSyncPlan.BLOCK_MS) }
+        val o = original.await()
+        val d = dubCapture.await()
+        if (o != null && o.sourceDurationMs > 0L) videoLength.set(o.sourceDurationMs)
+        if (o == null || d == null) {
+            trace("block at ${st / 60_000} min: not readable (original=${o != null} dub=${d != null})")
+            return@coroutineScope null
+        }
+        anyRead.set(true)
+        withContext(Dispatchers.Default) {
+            DubSyncAnalyzer.blockPoint(o, d, st + DubSyncPlan.BLOCK_MS / 2.0, probe.maxLag)
+        }
+    }
+
+    fun record(idx: Int, st: Long, pt: DubSyncAnalyzer.BlockPoint?) {
+        if (pt == null) {
+            trace("block at ${st / 60_000} min: no measurement")
+            return
+        }
+        val trusted = pt.z >= DubSyncAnalyzer.BLOCK_MIN_Z
+        trace("block at ${st / 60_000} min: lag ${pt.lagMs.toInt()}ms z=${"%.1f".format(pt.z)}" + if (trusted) "" else " (weak, skipped)")
+        if (trusted) good[idx] = pt
+    }
+
+    // A manual run on a dub that is not stretched yet: the first block is read alone and the dub's
+    // length is compared with the video's length it reports, so a known speed difference (PAL 25 fps vs
+    // 23.976 fps) is found after ONE block instead of after all of them have failed.
+    var firstBlockRead = false
+    if (dubLengthJob != null && primaries.isNotEmpty()) {
+        val st = DubSyncPlan.blockAltStart(primaries[0], 0, durationMs)
+        if (st != null) {
+            record(0, st, readBlock(st))
+            firstBlockRead = true
+            val dubLen = withTimeoutOrNull(SPEED_CHECK_WAIT_MS) { dubLengthJob.await() }
+            val vid = videoLength.get()
+            if (dubLen != null && vid > 0L) {
+                val known = DubSpeed.knownRatio(dubMs = dubLen, videoMs = vid)
+                if (known != null) {
+                    return@coroutineScope SyncOutcome(
+                        result = DubSyncAnalyzer.Result.Unreliable("hız farkı"),
+                        windowsUsed = 0,
+                        readAny = true,
+                        elapsedMs = SystemClock.elapsedRealtime() - startedAt,
+                        earlyRatio = known,
+                        videoDurationMs = vid
+                    )
+                }
+            }
+        }
+    }
+
+    for (attempt in 0 until DubSyncPlan.BLOCK_ATTEMPTS) {
+        val jobs = primaries.indices
+            .filter { it !in good && !(attempt == 0 && firstBlockRead && it == 0) }
+            .mapNotNull { idx -> DubSyncPlan.blockAltStart(primaries[idx], attempt, durationMs)?.let { idx to it } }
+        if (jobs.isEmpty()) break
+        val read = jobs.map { (idx, st) ->
+            async { gate.withPermit { Triple(idx, st, readBlock(st)) } }
+        }.awaitAll()
+        for ((idx, st, pt) in read) record(idx, st, pt)
+        Log.i(
+            DUB_SYNC_TAG,
+            "blocks: ${good.size}/${primaries.size} trusted after attempt ${attempt + 1} " +
+                "elapsed=${SystemClock.elapsedRealtime() - startedAt}ms"
+        )
+        if (good.size == primaries.size) break
+    }
+
+    SyncOutcome(
+        result = DubSyncAnalyzer.analyzeBlocks(good.values.toList(), primaries.size, trace),
+        windowsUsed = good.size,
+        readAny = anyRead.get(),
+        elapsedMs = SystemClock.elapsedRealtime() - startedAt,
+        videoDurationMs = videoLength.get()
+    )
+}
+
+/**
+ * Block mode on films of 30 min and longer; when it gives nothing (no decodable audio, too few trusted
+ * blocks) the window mode is tried, which also has the embedded-subtitle fallback.
+ */
+private suspend fun runMeasurement(
+    probe: SyncProbe,
+    durationMs: Long,
+    dubLengthJob: Deferred<Long?>?,
+    startedAt: Long
+): SyncOutcome {
+    if (DubSyncPlan.useBlocks(durationMs)) {
+        val blocks = measureBlocks(probe, durationMs, dubLengthJob, startedAt)
+        if (blocks.earlyRatio != null || blocks.result !is DubSyncAnalyzer.Result.Unreliable) return blocks
+        Log.i(DUB_SYNC_TAG, "block mode gave nothing (${blocks.result}): trying windows")
+        // The speed check was already done by the first block when it could read the video's length.
+        val check = dubLengthJob.takeIf { blocks.videoDurationMs <= 0L }
+        return measureWindows(probe, durationMs, check, startedAt)
+    }
+    return measureWindows(probe, durationMs, dubLengthJob, startedAt)
+}
+
 /** Stretches the dub by [known] and measures what is left (a plain constant shift again). */
 private fun PlayerRuntimeController.stretchAndResync(
     audio: ExternalAudio,
     known: Double,
     dubMs: Long?,
     videoMs: Long?,
-    refined: Boolean = false
+    refineRound: Int = 0,
+    wide: Boolean = false
 ) {
     Log.i(
         DUB_SYNC_TAG,
-        "speed difference: dub=${dubMs}ms video=${videoMs}ms ratio=$known refined=$refined -> stretching the dub"
+        "speed difference: dub=${dubMs}ms video=${videoMs}ms ratio=$known refineRound=$refineRound wide=$wide -> stretching the dub"
     )
     val shorter = known < 1.0
     Toast.makeText(
         context,
-        if (refined) {
+        if (refineRound > 0) {
             "Hız oranı inceltiliyor (%${DubStretch.percentText(known)}), kalan kayma yeniden ölçülecek…"
         } else {
             "Dublaj videodan %${DubStretch.percentText(known)} ${if (shorter) "kısa" else "uzun"}: " +
@@ -214,7 +509,10 @@ private fun PlayerRuntimeController.stretchAndResync(
     if (stretched != null) {
         // This job is done; a new one measures the stretched dub.
         dubSyncJob = null
-        startDubSync(stretched, silent = false, autoStretched = true, knownDurationMs = filmMs, refined = refined)
+        startDubSync(
+            stretched, silent = false, autoStretched = true, knownDurationMs = filmMs,
+            refineRound = refineRound, wide = wide
+        )
     }
 }
 
@@ -223,8 +521,10 @@ private fun PlayerRuntimeController.startDubSync(
     silent: Boolean,
     autoStretched: Boolean = false,
     knownDurationMs: Long? = null,
-    /** True when this run follows a refinement of the ratio: it is refined at most once. */
-    refined: Boolean = false
+    /** How often the ratio was refined in this chain of runs (0 = not yet); refined at most [MAX_REFINE_ROUNDS] times. */
+    refineRound: Int = 0,
+    /** Search +-60 s instead of +-15 s: a 25 fps dub is off by more than 15 s (known ratio, or nothing found at +-15 s). */
+    wide: Boolean = false
 ) {
     val player = _exoPlayer ?: return
     if (dubSyncJob?.isActive == true) {
@@ -238,17 +538,15 @@ private fun PlayerRuntimeController.startDubSync(
     val responseHeaders = currentStreamResponseHeaders
     val mimeType = currentStreamMimeType
     val memoryKey = syncMemoryKey(audio)
-    // A dub that is being stretched is read in its own time; its captures are put back on the film's time grid.
-    val stretch = audio.stretchRatio
     Toast.makeText(
         context,
-        if (silent) "Dublaj otomatik senkronlanıyor… (yaklaşık 1 dk)" else "Dublaj senkronu ölçülüyor… (yaklaşık 1 dk)",
+        if (silent) "Dublaj otomatik senkronlanıyor… (filme göre 1-5 dk)" else "Dublaj senkronu ölçülüyor… (filme göre 1-5 dk)",
         Toast.LENGTH_LONG
     ).show()
 
     dubSyncJob = scope.launch {
         val durationMs = awaitFilmDuration(player, knownDurationMs)
-        if (durationMs == null || durationMs < SYNC_MIN_DURATION_MS) {
+        if (durationMs == null || durationMs < DubSyncPlan.MIN_DURATION_MS) {
             Log.i(DUB_SYNC_TAG, "not measured: film duration=$durationMs")
             if (!silent) Toast.makeText(context, "Otomatik senkron için içerik çok kısa ya da süre bilinmiyor", Toast.LENGTH_LONG).show()
             return@launch
@@ -264,153 +562,63 @@ private fun PlayerRuntimeController.startDubSync(
                     ?.let { DubAudioProbe.durationMs(context, it, timeoutMs = 15_000L) }
             }
         } else null
-        var earlyRatio: Double? = null
-        var videoDurationMs = -1L
-        val starts = windowStarts(durationMs)
         val trace: (String) -> Unit = { Log.i(DUB_SYNC_TAG, it) }
-        val startedAt = SystemClock.elapsedRealtime()
 
-        val outcome = coroutineScope {
-            // The dub is a small audio file: its next window is read while the heavy original one is running.
-            val dubJobs = HashMap<Int, Deferred<ProbeCapture?>>()
-            fun dubWindow(i: Int): Deferred<ProbeCapture?> = dubJobs.getOrPut(i) {
-                async {
-                    val source = mediaSourceFactory.createExternalAudioSource(context, audio)
-                    if (source == null) null
-                    else {
-                        val filmLengthMs = SYNC_WINDOW_MS + 2 * SYNC_DUB_MARGIN_MS
-                        DubAudioProbe.capture(
-                            context,
-                            source,
-                            DubStretch.dubStartMs(starts[i] - SYNC_DUB_MARGIN_MS, stretch),
-                            DubStretch.dubLengthMs(filmLengthMs, stretch),
-                            timeoutMs = SYNC_DUB_TIMEOUT_MS
-                        )?.let { DubStretch.toFilmTime(it, stretch, (filmLengthMs / DubSyncAnalyzer.FRAME_MS).toInt()) }
-                    }
-                }
-            }
+        fun newOriginal(): MediaSource = mediaSourceFactory.createMediaSource(
+            context = context,
+            url = streamUrl,
+            headers = headers,
+            filename = filename,
+            responseHeaders = responseHeaders,
+            mimeTypeOverride = mimeType,
+            cacheKey = null,
+            externalAudios = emptyList(),
+            useDiskCache = false
+        )
 
-            val windows = ArrayList<Pair<ProbeCapture, ProbeCapture>>()
-            // Film position (centre of the stretch) of each entry of [windows]: a drift needs it.
-            val positions = ArrayList<Long>()
-            var failed = 0
-            var best: DubSyncAnalyzer.Result.Ok? = null
-            // True once it is clear the original's audio cannot be used: only the subtitles are tried then.
-            var audioSkipped = false
-            var last: DubSyncAnalyzer.Result = DubSyncAnalyzer.Result.Unreliable("yeterli ses penceresi yok")
-
-            for (i in starts.indices) {
-                // New MediaSource per probe; no cache key so nothing lands in the media cache. No
-                // subtitleConfigurations are passed on purpose: only subtitles inside the media count.
-                val original = async {
-                    DubAudioProbe.capture(
-                        context = context,
-                        source = mediaSourceFactory.createMediaSource(
-                            context = context,
-                            url = streamUrl,
-                            headers = headers,
-                            filename = filename,
-                            responseHeaders = responseHeaders,
-                            mimeTypeOverride = mimeType,
-                            cacheKey = null,
-                            externalAudios = emptyList(),
-                            useDiskCache = false
-                        ),
-                        startMs = starts[i],
-                        lengthMs = SYNC_WINDOW_MS,
-                        withCues = true,
-                        timeoutMs = SYNC_WINDOW_TIMEOUT_MS
-                    )
-                }
-                // The dub is small: its window is read while the heavy original one runs. On the first
-                // window of a speed check, its length (already being read) is waited for first, while
-                // the original downloads, so a known speed difference costs no dub window at all.
-                var dubLen: Long? = null
-                if (speedCheck && i == 0 && dubLengthJob != null) {
-                    dubLen = withTimeoutOrNull(SPEED_CHECK_WAIT_MS) { dubLengthJob.await() }
-                }
-                dubWindow(i)
-                if (i + 1 < starts.size) dubWindow(i + 1)
-                val o = original.await()
-                if (o != null && o.sourceDurationMs > 0L) videoDurationMs = o.sourceDurationMs
-                if (speedCheck && i == 0 && dubLen != null && o != null && o.sourceDurationMs > 0L) {
-                    val known = DubSpeed.knownRatio(dubMs = dubLen, videoMs = o.sourceDurationMs)
-                    if (known != null) {
-                        earlyRatio = known
-                        break
-                    }
-                }
-                val d = dubWindow(i).await()
-                dubJobs.remove(i)
-
-                if (o != null && d != null) {
-                    windows.add(o to d)
-                    positions.add(starts[i] + SYNC_WINDOW_MS / 2)
-                } else {
-                    failed++
-                }
-                Log.i(
-                    DUB_SYNC_TAG,
-                    "window ${i + 1}/${starts.size} at ${starts[i]}ms: ${if (o != null && d != null) "ok" else "failed"} " +
-                        "origAudio=${o?.bands != null} embeddedSubtitle=${o?.cueActivity != null} dub=${d != null} " +
-                        "elapsed=${SystemClock.elapsedRealtime() - startedAt}ms"
-                )
-
-                // Nothing readable at all: no point in trying further positions.
-                if (windows.isEmpty() && failed >= 2) break
-
-                // Audio first. Only when the original's audio is not decodable at all (and an embedded
-                // subtitle exists) the audio stage is skipped right away instead of waiting for more windows.
-                if (!audioSkipped && windows.size >= AUDIO_GIVE_UP_WINDOWS &&
-                    windows.none { it.first.bands != null } && windows.any { it.first.cueActivity != null }
-                ) {
-                    audioSkipped = true
-                    Log.i(DUB_SYNC_TAG, "original audio not decodable, embedded subtitle present: skipping the audio stage")
-                }
-
-                if (windows.size >= DubSyncAnalyzer.MIN_WINDOWS) {
-                    // While more windows are coming the audio gets its chance first: no subtitle fallback yet.
-                    val subtitleOnly = audioSkipped
-                    last = withContext(Dispatchers.Default) {
-                        DubSyncAnalyzer.analyze(
-                            windows, trace, positions.toList(),
-                            subtitleFallback = subtitleOnly, skipAudio = subtitleOnly
-                        )
-                    }
-                    val ok = last as? DubSyncAnalyzer.Result.Ok
-                    if (ok != null) {
-                        best = ok
-                        break
-                    }
-                }
-            }
-            // All windows are read and the audio gave nothing: now (and only now) the subtitles are tried,
-            // on the same windows (the cues were captured with them, nothing is downloaded again).
-            if (best == null && !audioSkipped && windows.size >= DubSyncAnalyzer.MIN_WINDOWS) {
-                last = withContext(Dispatchers.Default) {
-                    DubSyncAnalyzer.analyze(windows, trace, positions.toList(), subtitleFallback = true)
-                }
-                (last as? DubSyncAnalyzer.Result.Ok)?.let { best = it }
-            }
-            // The prefetched dub window that is not needed any more.
-            coroutineContext[Job]?.children?.forEach { it.cancel() }
-
-            SyncOutcome(
-                result = best ?: last,
-                windowsUsed = windows.size,
-                elapsedMs = SystemClock.elapsedRealtime() - startedAt,
-                earlyRatio = earlyRatio,
-                videoDurationMs = videoDurationMs
-            )
-        }
-        Log.i(DUB_SYNC_TAG, "done: windows=${outcome.windowsUsed} elapsed=${outcome.elapsedMs}ms result=${outcome.result}")
+        // [stretchRatio]: how the dub is read (not necessarily what is applied to the player: see the trials below).
+        fun probe(stretchRatio: Double, wideRange: Boolean) = SyncProbe(
+            context = context,
+            newOriginal = { newOriginal() },
+            newDub = { mediaSourceFactory.createExternalAudioSource(context, audio) },
+            stretch = stretchRatio,
+            maxLag = if (wideRange) DubSyncAnalyzer.WIDE_MAX_LAG else DubSyncAnalyzer.MAX_LAG
+        )
 
         // The user may have switched stream or dub while we were measuring.
-        if (currentStreamUrl != streamUrl || streamExternalAudios.none { it.url == audio.url }) return@launch
+        fun userSwitched() = currentStreamUrl != streamUrl || streamExternalAudios.none { it.url == audio.url }
+
+        val outcome = runMeasurement(
+            probe(audio.stretchRatio, wide), durationMs, dubLengthJob, SystemClock.elapsedRealtime()
+        )
+        Log.i(
+            DUB_SYNC_TAG,
+            "done: used=${outcome.windowsUsed} elapsed=${outcome.elapsedMs}ms wide=$wide result=${outcome.result}"
+        )
+
+        if (userSwitched()) return@launch
 
         val early = outcome.earlyRatio
         if (early != null) {
-            stretchAndResync(audio, early, dubLengthJob?.await(), outcome.videoDurationMs)
+            // A known PAL <-> film ratio: the shift can be larger than 15 s right from the start.
+            stretchAndResync(audio, early, dubLengthJob?.await(), outcome.videoDurationMs, wide = true)
+            return@launch
+        }
+
+        // Nothing found within +-15 s: once more with +-60 s (a 25 fps dub is off by more than 15 s).
+        if (!wide && outcome.readAny &&
+            (outcome.result is DubSyncAnalyzer.Result.Unreliable || outcome.result is DubSyncAnalyzer.Result.Jump)
+        ) {
+            Log.i(DUB_SYNC_TAG, "nothing within +-${DubSyncAnalyzer.MAX_LAG * DubSyncAnalyzer.FRAME_MS / 1000}s: widening to +-60s")
+            if (!silent) {
+                Toast.makeText(
+                    context,
+                    "Sonuç ±15 sn içinde bulunamadı, arama ±60 sn'ye genişletiliyor…",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            dubSyncJob = null
+            startDubSync(audio, silent, autoStretched, durationMs, refineRound, wide = true)
             return@launch
         }
 
@@ -449,7 +657,8 @@ private fun PlayerRuntimeController.startDubSync(
                 Log.i(DUB_SYNC_TAG, "drift: slope=${r.slope} offset=${r.offsetMs}ms lagNow=${lagNow}ms inliers=${r.inliers}/${r.windows}")
                 if (DubStretch.isOn(audio.stretchRatio)) {
                     // The ratio of a stretch is one of a few nominal ones; the true one can differ by ~0.1%
-                    // (about 5 s over a film). What is left over is the slope: use it to refine the ratio once.
+                    // (about 5 s over a film). What is left over is the slope: use it to refine the ratio
+                    // (snapped to a nominal one when it is that close), up to MAX_REFINE_ROUNDS times.
                     if (autoStretched && DubSpeed.isWrongHypothesis(r.slope)) {
                         Log.i(DUB_SYNC_TAG, "stretch ${audio.stretchRatio} left slope ${r.slope}: wrong guess, taken back")
                         applyDubStretch(audio, 1.0)
@@ -458,16 +667,16 @@ private fun PlayerRuntimeController.startDubSync(
                         }
                         return@launch
                     }
-                    if (!refined) {
-                        val better = DubSpeed.refinedRatio(audio.stretchRatio, r.slope)
+                    if (refineRound < MAX_REFINE_ROUNDS) {
+                        val better = DubSpeed.refinedSnapped(audio.stretchRatio, r.slope)
                         if (better != null) {
-                            stretchAndResync(audio, better, null, outcome.videoDurationMs, refined = true)
+                            stretchAndResync(audio, better, null, outcome.videoDurationMs, refineRound = refineRound + 1, wide = wide)
                             return@launch
                         }
                     }
-                    // The refined ratio was measured and it still drifts clearly: the guess behind the
-                    // stretch was wrong. Do not leave it playing; take it back like the other failures.
-                    if (autoStretched && refined && DubSpeed.refinementFailed(r.slope)) {
+                    // The ratio was refined as often as allowed and it still drifts clearly: the guess behind
+                    // the stretch was wrong. Do not leave it playing; take it back like the other failures.
+                    if (autoStretched && refineRound >= MAX_REFINE_ROUNDS && DubSpeed.refinementFailed(r.slope)) {
                         Log.i(DUB_SYNC_TAG, "refined stretch ${audio.stretchRatio} still leaves slope ${r.slope}: taken back")
                         applyDubStretch(audio, 1.0)
                         if (!silent) {
@@ -486,8 +695,14 @@ private fun PlayerRuntimeController.startDubSync(
                     Toast.LENGTH_LONG
                 ).show()
             }
-            is DubSyncAnalyzer.Result.Unreliable -> {
-                val reason = if (outcome.windowsUsed == 0) "kaynak okunamadı" else r.reason
+            is DubSyncAnalyzer.Result.Unreliable, is DubSyncAnalyzer.Result.Jump -> {
+                val reason = if (r is DubSyncAnalyzer.Result.Jump) {
+                    jumpText(r)
+                } else if (!outcome.readAny) {
+                    "kaynak okunamadı"
+                } else {
+                    (r as DubSyncAnalyzer.Result.Unreliable).reason
+                }
                 Log.i(DUB_SYNC_TAG, "unreliable: $reason")
                 if (autoStretched) {
                     // The stretch did not make the dub measurable: do not leave a guess playing.
@@ -501,20 +716,7 @@ private fun PlayerRuntimeController.startDubSync(
                     // windows can see. The two lengths tell. Only now, so a good result costs nothing extra.
                     val lengths = coroutineScope {
                         val videoLength = async {
-                            outcome.videoDurationMs.takeIf { it > 0L } ?: DubAudioProbe.durationMs(
-                                context,
-                                mediaSourceFactory.createMediaSource(
-                                    context = context,
-                                    url = streamUrl,
-                                    headers = headers,
-                                    filename = filename,
-                                    responseHeaders = responseHeaders,
-                                    mimeTypeOverride = mimeType,
-                                    cacheKey = null,
-                                    externalAudios = emptyList(),
-                                    useDiskCache = false
-                                )
-                            )
+                            outcome.videoDurationMs.takeIf { it > 0L } ?: DubAudioProbe.durationMs(context, newOriginal())
                         }
                         val dubLength = async {
                             dubLengthJob?.await()
@@ -535,8 +737,33 @@ private fun PlayerRuntimeController.startDubSync(
                         null
                     }
                     if (known != null) {
-                        stretchAndResync(audio, known, dub, video)
+                        stretchAndResync(audio, known, dub, video, wide = true)
                         return@launch
+                    }
+                    // The lengths differ, but not by a known speed change, and +-60 s found nothing either:
+                    // try the known speed pairs one after the other, the likeliest first (manual runs only: it is a
+                    // guess, and an automatic run does not change anything on a guess). The dub is only READ
+                    // at that speed here (the player is not touched); the first pair that gives a result is
+                    // then applied for real and measured again.
+                    if (!silent && wide && video != null && dub != null && DubSpeed.lengthsDiffer(dubMs = dub, videoMs = video)) {
+                        for (ratio in DubSpeed.trialRatios(dubShorter = dub < video)) {
+                            if (userSwitched()) return@launch
+                            Log.i(DUB_SYNC_TAG, "trying known speed pair x$ratio")
+                            run {
+                                Toast.makeText(
+                                    context,
+                                    "25 fps olabilir: dublaj x${"%.5f".format(java.util.Locale.US, ratio)} oranında deneniyor…",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            val trial = runMeasurement(probe(ratio, true), durationMs, null, SystemClock.elapsedRealtime())
+                            Log.i(DUB_SYNC_TAG, "trial x$ratio: ${trial.result}")
+                            if (userSwitched()) return@launch
+                            if (trial.result is DubSyncAnalyzer.Result.Ok || trial.result is DubSyncAnalyzer.Result.Drift) {
+                                stretchAndResync(audio, ratio, dub, video, wide = true)
+                                return@launch
+                            }
+                        }
                     }
                     val speedNote = if (video != null && dub != null) DubSpeed.explain(dubMs = dub, videoMs = video) else null
                     val suffix = speedNote?.let { " — $it" }.orEmpty()
@@ -546,6 +773,16 @@ private fun PlayerRuntimeController.startDubSync(
             }
         }
     }
+}
+
+/** "Kayma film boyunca sabit değil: 20. dk +1,2 sn, 60. dk +3,4 sn …" for the blocks that disagree. */
+private fun jumpText(r: DubSyncAnalyzer.Result.Jump): String {
+    val shown = if (r.points.size <= 4) r.points else DubSyncPlan.spreadOrder(r.points).take(4).sortedBy { it.posMs }
+    val parts = shown.joinToString(", ") {
+        val sec = String.format(java.util.Locale.US, "%+.1f", it.lagMs / 1000.0).replace('.', ',')
+        "${Math.round(it.posMs / 60_000.0)}. dk $sec sn"
+    }
+    return "kayma film boyunca sabit ya da düz bir doğru değil (kurgu farkı olabilir): $parts"
 }
 
 /**

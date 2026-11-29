@@ -154,4 +154,80 @@ class DubSyncAnalyzerTest {
         assertTrue(DubSyncAnalyzer.analyze(w) is DubSyncAnalyzer.Result.Unreliable)
         assertTrue(DubSyncAnalyzer.analyze(w.take(1)) is DubSyncAnalyzer.Result.Unreliable)
     }
+
+    // ---- wide range and block mode -------------------------------------------------------------
+
+    @Test
+    fun crossCorrelationFindsALagBeyondTheNormalRange() {
+        // +-60 s range: the dub holds the same content 40 s (4000 frames) later than the original.
+        val wide = DubSyncAnalyzer.WIDE_MAX_LAG
+        val rnd = kotlin.random.Random(7)
+        val a = DoubleArray(2000) { rnd.nextDouble() - 0.5 }
+        val b = DoubleArray(a.size + 2 * wide) { 0.1 * (rnd.nextDouble() - 0.5) }
+        val lag = 4000
+        for (i in a.indices) b[wide + lag + i] += a[i]
+        val r = DubSyncAnalyzer.crossCorrelate(a, b, bLead = wide, maxLag = wide)
+        assertEquals(2 * wide + 1, r.size)
+        val peak = r.indices.maxByOrNull { r[it] }!!
+        assertEquals(wide + lag, peak)
+    }
+
+    @Test
+    fun blockPointMeasuresOneWindowOnItsOwn() {
+        val (orig, dub) = window(seed = 11, musicLagFrames = 50, speechLagFrames = 50)
+        val p = DubSyncAnalyzer.blockPoint(orig, dub, centerMs = 1_000_000.0)
+        assertTrue("no block point", p != null)
+        assertEquals(1_000_000.0, p!!.posMs, 0.0)
+        assertTrue("lag ${p.lagMs}", abs(p.lagMs - 500.0) <= 30.0)
+    }
+
+    private fun blocks(count: Int, lagAt: (Double) -> Double): List<DubSyncAnalyzer.BlockPoint> =
+        List(count) {
+            val pos = 90_000.0 + it * 400_000.0
+            DubSyncAnalyzer.BlockPoint(pos, lagAt(pos), z = 12.0)
+        }
+
+    @Test
+    fun blocksWithTheSameLagGiveOneConstantShift() {
+        val pts = blocks(16) { 1200.0 + (if ((it / 400_000.0).toInt() % 2 == 0) 20.0 else -20.0) }
+        val r = DubSyncAnalyzer.analyzeBlocks(pts, 16)
+        assertTrue("expected Ok but was $r", r is DubSyncAnalyzer.Result.Ok)
+        r as DubSyncAnalyzer.Result.Ok
+        assertEquals(DubSyncAnalyzer.Method.MUSIC_EFFECTS_BLOCKS, r.method)
+        assertTrue("lag ${r.lagMs}", abs(r.lagMs - 1200) <= 30)
+    }
+
+    @Test
+    fun blocksOnASlopedLineGiveADrift() {
+        // 0.0004 ms per ms = 24 ms per minute: about 2.9 s over the 2 h film.
+        val pts = blocks(16) { 200.0 + 0.0004 * it }
+        val r = DubSyncAnalyzer.analyzeBlocks(pts, 16)
+        assertTrue("expected Drift but was $r", r is DubSyncAnalyzer.Result.Drift)
+        r as DubSyncAnalyzer.Result.Drift
+        assertEquals(0.0004, r.slope, 0.00002)
+        assertTrue("offset ${r.offsetMs}", abs(r.offsetMs - 200) <= 40)
+    }
+
+    @Test
+    fun blocksThatJumpAreListedNotFixed() {
+        val pts = blocks(16) { if (it < 3_000_000.0) 0.0 else 3_000.0 }
+        val r = DubSyncAnalyzer.analyzeBlocks(pts, 16)
+        assertTrue("expected Jump but was $r", r is DubSyncAnalyzer.Result.Jump)
+        assertEquals(16, (r as DubSyncAnalyzer.Result.Jump).points.size)
+    }
+
+    @Test
+    fun oneWrongBlockIsDroppedWhenThereAreManyBlocks() {
+        val pts = blocks(16) { 800.0 }.toMutableList()
+        pts[5] = DubSyncAnalyzer.BlockPoint(pts[5].posMs, 5_000.0, z = 7.0)
+        val r = DubSyncAnalyzer.analyzeBlocks(pts, 16)
+        assertTrue("expected Ok but was $r", r is DubSyncAnalyzer.Result.Ok)
+        assertTrue("lag ${(r as DubSyncAnalyzer.Result.Ok).lagMs}", abs(r.lagMs - 800) <= 30)
+    }
+
+    @Test
+    fun tooFewBlocksAreUnreliable() {
+        val r = DubSyncAnalyzer.analyzeBlocks(blocks(1) { 100.0 }, 16)
+        assertTrue(r is DubSyncAnalyzer.Result.Unreliable)
+    }
 }

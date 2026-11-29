@@ -25,6 +25,16 @@ internal object DubSpeed {
         Known(25.0, 24.0)
     )
 
+    /**
+     * 24 <-> 23.976 fps (0.1%): too small to be told from the lengths, so it is only recognised from a
+     * measured slope ([snapRatio]). The app cannot stretch by that little (see [DubStretch.isOn]); the
+     * name is only used to say what the drift is.
+     */
+    private val SLIGHT = listOf(Known(23.976, 24.0), Known(24.0, 23.976))
+
+    /** A measured ratio this close (absolute) to a nominal one is replaced by the nominal one. */
+    private const val SNAP_TOL = 0.0003
+
     /** Lengths closer than this are "the same": a few seconds of extra silence do not mean another speed. */
     private const val SAME_BELOW = 0.003
 
@@ -65,6 +75,39 @@ internal object DubSpeed {
         return KNOWN.minByOrNull { abs(ratio - it.ratio) }
             ?.takeIf { abs(ratio - it.ratio) / it.ratio < MATCH_TOLERANCE }
             ?.ratio
+    }
+
+    /** True when the two lengths differ clearly (more than [SAME_BELOW]); whether by a known speed change or not. */
+    fun lengthsDiffer(dubMs: Long, videoMs: Long): Boolean =
+        dubMs > 0L && videoMs > 0L && abs(dubMs.toDouble() / videoMs - 1.0) >= SAME_BELOW
+
+    /** True when [ratio] is one of the nominal PAL <-> film ratios (these can shift the dub by more than 15 s). */
+    fun isKnownRatio(ratio: Double): Boolean = KNOWN.any { abs(ratio - it.ratio) < 1e-9 }
+
+    /**
+     * The nominal ratios to try one after the other when the lengths said nothing and a wide search
+     * found no shift either, the likeliest first: a dub shorter than the film is a faster one (ratio < 1).
+     */
+    fun trialRatios(dubShorter: Boolean): List<Double> =
+        KNOWN.map { it.ratio }.sortedWith(compareBy({ (it < 1.0) != dubShorter }, { it }))
+
+    /** [ratio] replaced by the nominal ratio when it is within [SNAP_TOL] of one; the second value names it, else null. */
+    fun snapRatio(ratio: Double): Pair<Double, String?> {
+        val nearest = (SLIGHT + KNOWN).minByOrNull { abs(ratio - it.ratio) } ?: return ratio to null
+        return if (abs(ratio - nearest.ratio) <= SNAP_TOL) {
+            nearest.ratio to "video ${fps(nearest.fpsVideo)} fps, dublaj ${fps(nearest.fpsDub)} fps"
+        } else ratio to null
+    }
+
+    /**
+     * [refinedRatio] snapped to a nominal ratio; null when it is no plausible stretch or the same as [current].
+     * After the snap the dub is stretched by exactly 23.976/25 (or 24/25, ...) instead of a value that
+     * only differs by measurement noise.
+     */
+    fun refinedSnapped(current: Double, slope: Double): Double? {
+        val raw = refinedRatio(current, slope) ?: return null
+        val snapped = snapRatio(raw).first
+        return snapped.takeIf { DubStretch.isOn(it) && abs(it - current) > 1e-9 }
     }
 
     /**

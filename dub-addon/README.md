@@ -82,7 +82,7 @@ gömülü altyazı varsa ses aşaması atlanır (`skipAudio`), doğrudan altyaz�
 **Toast** hangi kademenin çalıştığını gösterir: `[müzik/efekt, 24 sn]`, `[gömülü altyazı – ses yetersizdi, 31 sn]`,
 `[gömülü altyazı + müzik/efekt, 31 sn]`.
 
-**Bilinen bedel:** ses kesin sonuç vermezse altyazıya geçmeden önce tüm pencereler (en çok 8) okunur; eskiden altyazı
+**Bilinen bedel:** ses kesin sonuç vermezse altyazıya geçmeden önce tüm pencereler (en çok 25) okunur; eskiden altyazı
 3. pencerede sonuç verirse ölçüm orada biterdi. Ses tek başına karar verdiği için eşikler (`minPsr`, destek oranı) eskisi
 gibi sıkı tutuldu; altyazı artık yanlış bir ses tepesini yakalayan ikinci bir kontrol değildir.
 
@@ -92,10 +92,45 @@ ses yetersiz → altyazı yalnızca yedek (`subtitleFallback = false` iken sonu�
 Çalıştırmak için Nuvio klasöründe `./gradlew :app:testFullDebugUnitTest --tests "*DubSyncAnalyzerTest"` (görev adı
 flavor'a göre değişebilir).
 
+## Ölçüm planı: pencere modu ve blok modu
+Mantık PC betiği `dub_sync.py` ile aynıdır (`DubSyncPlan.kt`, Android'siz ve birim testli).
+
+**Pencere modu** (30 dk'dan kısa filmler, ya da blok modu sonuç vermezse):
+- Filmin %10–%88 aralığından en çok **25** pencere, her biri **30 sn**. Pencereler uçlardan başlayıp aralıkları doldurur
+  (en erken ve en geç pencere ilk sıradadır), böylece hız farkı erken fark edilir.
+- **Erken durma:** en az 6 pencere okunmuş, pencereler filmin hem ilk hem son bölümünden gelmiş ve üst üste 3 analiz aynı
+  sonucu (±60 ms) vermişse durulur. Eğimli sonuçta (*Drift*) aynı kural başta ve sonda hesaplanan kaymaya ±200 ms ile uygulanır.
+- Altyazı yalnızca yedektir (yukarıdaki karar sırası aynen geçerli). Pencerelerin korelasyon eğrileri bir kez hesaplanıp
+  saklanır (`CurveCache`), yeni pencere gelince baştan hesaplanmaz.
+- Eğri ortalaması tek bir sabit kayma gösterse bile pencerelerin çoğu (en az %40) bir eğim doğrusunda duruyorsa sonuç
+  *Drift* sayılır; tek bir gecikme filmin yalnızca bir yerinde doğru olurdu.
+
+**Blok modu** (**30 dk ve daha uzun** filmler, varsayılan):
+- Film 16 eşit dilime bölünür, her dilimin ortasından **2 dk**'lık bir blok okunur; 4 blok aynı anda okunur.
+- Her blok kendi kaymasını verir (güvenilir sayılması için z ≥ 6). Hepsi ±80 ms içinde aynıysa **sabit kayma**;
+  ±150 ms içinde düz bir doğruya oturuyorsa **Drift**; 12+ blok varsa tek bir aykırı blok atılabilir; hiçbiri değilse
+  **atlama** (`Result.Jump`, kurgu/logo farkı): hiçbir şey uygulanmaz, bloklar mesajda listelenir.
+- Okunamayan ya da zayıf blok aynı dilimin başka yerinden (bir blok sonrası, bir blok öncesi) yeniden denenir.
+- Blok modu yalnızca sesle çalışır. Orijinal ses çözülemiyorsa ya da güvenilir blok yoksa pencere moduna (altyazı yedeğiyle) geçilir.
+- Hız farkı kontrolü blokta da vardır: ilk blok tek başına okunur, dublajın süresiyle karşılaştırılır, bilinen oran
+  tutarsa kalan bloklar okunmaz.
+
+**Bedel:** pencere 15 sn'den 30 sn'e, pencere sayısı 8'den 25'e çıktı; blok modunda toplam 16 × 2 dk = 32 dk film okunur
+(4K remux'te bu GB'larca veri demektir). Değerler `DubSyncPlan` içindeki sabitlerdir (`WINDOW_MS`, `MAX_WINDOWS`,
+`BLOCK_MS`, `BLOCK_COUNT`, `BLOCK_PARALLEL`, `BLOCK_MIN_VIDEO_MS`); zayıf cihazlarda/ağlarda düşürmek için tek yer burası.
+
 ## Senkron arama aralığı
-Otomatik ölçüm dublajın orijinalden **±15 saniyeye kadar** kaymış olmasını yakalar (eskiden ±8 sn). Bunun için her
-pencerede dublaj sesi, orijinalden 15 sn önce başlayıp 15 sn sonra biten, toplam 45 sn'lik bir parça olarak okunur;
-orijinal taraf (ağır olan) 15 sn'lik pencere olarak kalır. Dublaj küçük bir ses dosyası olduğundan ek maliyet azdır.
+Otomatik ölçüm önce dublajın orijinalden **±15 saniyeye kadar** kaymış olmasını arar. Bunun için her
+pencerede dublaj sesi, orijinalden 15 sn önce başlayıp 15 sn sonra biten bir parça olarak okunur (30 sn'lik pencerede
+toplam 60 sn); orijinal taraf (ağır olan) pencere/blok uzunluğunda kalır. Dublaj küçük bir ses dosyası olduğundan ek maliyet azdır.
+
+**Geniş arama (±60 sn):** ±15 sn içinde sonuç çıkmazsa (*Unreliable* ya da *Jump*) ölçüm bir kez **±60 sn** ile tekrarlanır
+(`DubSyncAnalyzer.WIDE_MAX_LAG`; dublaj tarafı 150 sn'lik parça olarak okunur). 25 fps kaynaklı dublajda kayma baştan 15 sn'yi
+aşabileceği için, süre karşılaştırması bilinen bir hız oranı verdiğinde dublaj uzatıldıktan sonraki ölçümler de baştan ±60 sn ile yapılır.
+Geniş arama da sonuç vermezse ve iki süre farklıysa ama bilinen bir oranla örtüşmüyorsa, bilinen dört hız çifti (23.976/25, 24/25,
+25/23.976, 25/24) sırayla **dublajı yalnızca okuyarak** denenir (oynatıcıya dokunulmaz; kısa dublaj için yavaşlatma oranları önce).
+Bu tahmin yalnızca menüden elle çalıştırılan senkronda yapılır; otomatik mod tahmin üzerine bir şey değiştirmez.
+Sonuç veren ilk çift gerçekten uygulanır ve kalan kayma yeniden ölçülür.
 Kayma sabit değilse (25 ↔ 23.976 fps gibi hız farkı) ölçüm yine güvenilir değil der.
 
 ## Hız farkı (kayma sabit değilse)
@@ -105,12 +140,17 @@ büyür ve tek bir gecikmeyle düzelmez. Eklenti bunu iki yolla ayırt eder:
   uydurulur. Doğru eğimliyse "Kayma sabit değil" denir ve gecikme **şu anki konuma göre** ayarlanır (yalnızca menüden elle
   çalıştırınca; otomatik modda dokunulmaz). İlerledikçe yeniden senkronlamak gerekir. Doğru düzse (diğer pencereler
   gürültüymüş), normal sonuç olarak uygulanır.
-- **Büyük hız farkı** (PAL %4,1 gibi): kayma ±15 sn aralığının çok dışına çıkar, ölçüm başarısız olur. Bu durumda dublajın ve
+- **Büyük hız farkı** (PAL %4,1 gibi): kayma ±15 sn aralığının çok dışına çıkar, ölçüm başarısız olur (geniş aramaya yukarıya bakın). Bu durumda dublajın ve
   videonun süreleri ayrıca okunur. Fark **bilinen bir hız değişimiyle** (23.976 ↔ 25 ya da 24 ↔ 25 fps) örtüşüyorsa dublaj
   otomatik olarak yavaşlatılır (ya da hızlandırılır) ve geriye kalan sabit kayma yeniden ölçülür (aşağıya bakın).
   Örtüşmüyorsa (farklı kurgu, fazladan bölüm olabilir) hiçbir şey uygulanmaz; yalnızca fark mesajda gösterilir.
 
 ## Dublajı yavaşlatma / hızlandırma (zaman uzatma)
+Uzatmadan sonra hâlâ eğim kalırsa oran ölçülen eğimle **en çok 3 kez** inceltilir; her seferinde bilinen bir oran
+(23.976/25, 24/25, …) 0,0003 içindeyse tam o orana yapıştırılır (`DubSpeed.snapRatio`), ölçüm gürültüsü oran olmaz.
+Aynı oran iki kez denenmez. 24 ↔ 23.976 (%0,1) farkı oynatıcıda uzatılamayacak kadar küçüktür (Sonic %1'in altında kapanır);
+o fark yalnızca "kayma sabit değil" olarak bildirilir.
+
 Yalnızca menüden elle çalıştırılan senkronda (otomatik mod tahmin üzerine bir şey değiştirmez) ve süre oranı bilinen bir hız
 farkıyla örtüşünce devreye girer. Üç parça birlikte çalışır:
 - `DubStretchMediaSource`: dublaj kaynağının zaman çizgisini film zamanına çevirir (dublaj zamanı = film zamanı × oran).

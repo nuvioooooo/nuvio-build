@@ -57,6 +57,13 @@ internal object DubSyncAnalyzer {
      * that every lag is compared over the FULL original window (see [crossCorrelate]).
      */
     const val MAX_LAG = 1500
+
+    /**
+     * Wider range (6000 = +-60 s) for the second attempt when +-15 s found nothing: a dub made from a
+     * 25 fps version is off by more than 15 s from the start. Every function that takes a `maxLag`
+     * uses this value instead of [MAX_LAG] then; the dub capture must be 2 * maxLag longer.
+     */
+    const val WIDE_MAX_LAG = 6000
     const val MIN_USABLE_FRAMES = 1000
 
     /** Windows needed before [analyze] can say anything. */
@@ -90,19 +97,35 @@ internal object DubSyncAnalyzer {
     private const val REFINE_MIN_SUPPORT = 2
 
     // Drift: every window's own peak is a point (film position, lag); a line through enough of them
-    // says the lag is not constant. Random peaks are spread over +-15 s, so four of them landing
-    // within a few hundred ms of one line by chance is practically impossible.
-    private const val DRIFT_MIN_POINTS = 4
+    // says the lag is not constant. Random peaks are spread over the search range, so five of them
+    // landing within a few hundred ms of one line by chance is practically impossible. The music
+    // stage uses more windows (up to 25) and so asks for five points; the subtitle stage keeps four.
+    private const val DRIFT_MIN_POINTS_ME = 5
+    private const val DRIFT_MIN_POINTS_SUB = 4
     private const val DRIFT_MIN_SPAN_MS = 120_000.0
     private const val DRIFT_MAX_SLOPE = 0.01
     private const val DRIFT_MIN_TOTAL_MS = 300.0
-    private const val DRIFT_MIN_Z_ME = 5.0
+    private const val DRIFT_MIN_Z_ME = 4.0
     private const val DRIFT_MIN_Z_SUB = 4.5
     private const val DRIFT_TOL_MS_ME = 120.0
     private const val DRIFT_TOL_MS_SUB = 250.0
 
+    // Block mode (long films): one correlation per block instead of an average over windows.
+    /** Blocks whose peak is below this z-score are not trusted. */
+    const val BLOCK_MIN_Z = 6.0
+
+    /** Blocks within this many ms of the median all show the same constant shift. */
+    private const val BLOCK_TOL_MS = 80.0
+
+    /** Blocks within this many ms of a line: a drift (single peaks are only accurate to ~100 ms). */
+    private const val BLOCK_FIT_TOL_MS = 150.0
+
+    /** With at least this many blocks a single outlier block (a wrong peak) may be dropped. */
+    private const val BLOCK_OUTLIER_MIN_POINTS = 12
+
     enum class Method(val label: String) {
         MUSIC_EFFECTS("müzik/efekt"),
+        MUSIC_EFFECTS_BLOCKS("müzik/efekt, bloklar"),
         SUBTITLES("gömülü altyazı – ses yetersizdi"),
         SUBTITLES_REFINED("gömülü altyazı + müzik/efekt")
     }
@@ -138,6 +161,24 @@ internal object DubSyncAnalyzer {
         }
 
         data class Unreliable(val reason: String) : Result()
+
+        /**
+         * Block mode only: the lag is neither constant nor on one line over the film (a cut, a
+         * logo, a different edit). [points] are the trusted blocks (film position, lag), sorted by position.
+         */
+        data class Jump(val points: List<BlockPoint>, val windows: Int) : Result()
+    }
+
+    /** One trusted block: its centre on the film (ms), the lag measured there (ms) and its z-score. */
+    class BlockPoint(val posMs: Double, val lagMs: Double, val z: Double)
+
+    /**
+     * Correlation curves are expensive (FFTs over up to 150 s of dub) and the controller's loop
+     * analyses the growing list of windows again after every window; the curve of a window never
+     * changes, so it is kept here. One cache per measurement run (it belongs to one [maxLag]).
+     */
+    class CurveCache(val maxLag: Int) {
+        internal val music = java.util.IdentityHashMap<ProbeCapture, DoubleArray?>()
     }
 
     /** What the loop in the controller needs to know to decide whether more windows would help. */
@@ -154,7 +195,9 @@ internal object DubSyncAnalyzer {
         trace: (String) -> Unit = {},
         positionsMs: List<Long>? = null,
         subtitleFallback: Boolean = true,
-        skipAudio: Boolean = false
+        skipAudio: Boolean = false,
+        maxLag: Int = MAX_LAG,
+        cache: CurveCache? = null
     ): Result {
         if (windows.size < MIN_WINDOWS) return Result.Unreliable("yeterli ses penceresi yok (${windows.size}/$MIN_WINDOWS)")
         val positions = positionsMs?.takeIf { it.size == windows.size }
@@ -162,15 +205,26 @@ internal object DubSyncAnalyzer {
 
         // ---- stage 1: music/effects ----
         val meUsed = ArrayList<Int>()
-        val me = if (skipAudio) null else musicCurves(windows, meUsed)
+        val me = if (skipAudio) null else musicCurves(windows, meUsed, maxLag, cache)
         if (me != null) {
-            val verdict = judge(me, ME, "müzik/efekt", trace)
-            if (verdict.ok) return verdict.toOk(Method.MUSIC_EFFECTS, precise = true)
-            reasons += verdict.reason
-            if (positions != null) {
-                fitDrift(me, meUsed, positions, ME, DRIFT_MIN_Z_ME, DRIFT_TOL_MS_ME, Method.MUSIC_EFFECTS, windows.size, trace)
-                    ?.let { return it }
+            val verdict = judge(me, ME, "müzik/efekt", maxLag, trace)
+            // The windows' own peaks on a sloped line = the dub runs at another speed. Even when the
+            // averaged curve shows one clear shift (a sloped line also has a strongest point), the slope
+            // wins when most windows sit on the line: a single delay would only be right at one spot.
+            val fitted = positions?.let {
+                fitDrift(
+                    me, meUsed, it, ME, DRIFT_MIN_Z_ME, DRIFT_TOL_MS_ME, DRIFT_MIN_POINTS_ME,
+                    Method.MUSIC_EFFECTS, windows.size, maxLag, trace
+                )
             }
+            val drift = fitted as? Result.Drift
+            if (drift != null) {
+                val need = max(DRIFT_MIN_POINTS_ME, ceil(me.size * ME.supportFraction).toInt())
+                if (!verdict.ok || drift.inliers >= need) return drift
+            }
+            if (verdict.ok) return verdict.toOk(Method.MUSIC_EFFECTS, precise = true)
+            (fitted as? Result.Ok)?.let { return it }
+            reasons += verdict.reason
         } else {
             reasons += "orijinal ses çözülemedi"
         }
@@ -180,15 +234,15 @@ internal object DubSyncAnalyzer {
         // ---- stage 2: embedded subtitles (only because the audio gave nothing) ----
         trace("ses yetersiz -> gömülü altyazıya geçildi")
         val subUsed = ArrayList<Int>()
-        val sub = subtitleCurves(windows, subUsed)
+        val sub = subtitleCurves(windows, subUsed, maxLag)
         if (sub == null) {
             reasons += "gömülü altyazı yok/yetersiz"
             return Result.Unreliable(reasons.joinToString("; "))
         }
-        val subVerdict = judge(sub, SUB, "gömülü altyazı", trace)
+        val subVerdict = judge(sub, SUB, "gömülü altyazı", maxLag, trace)
         if (subVerdict.ok) {
             // Audio that is partly readable but was not conclusive may still pin the subtitle value down.
-            val refined = me?.let { refine(it, subVerdict.lagFrames, trace) }
+            val refined = me?.let { refine(it, subVerdict.lagFrames, maxLag, trace) }
             return if (refined != null) {
                 Result.Ok(
                     lagMs = Math.round(refined * FRAME_MS).toInt(),
@@ -202,8 +256,10 @@ internal object DubSyncAnalyzer {
         }
         reasons += subVerdict.reason
         if (positions != null) {
-            fitDrift(sub, subUsed, positions, SUB, DRIFT_MIN_Z_SUB, DRIFT_TOL_MS_SUB, Method.SUBTITLES, windows.size, trace)
-                ?.let { return it }
+            fitDrift(
+                sub, subUsed, positions, SUB, DRIFT_MIN_Z_SUB, DRIFT_TOL_MS_SUB, DRIFT_MIN_POINTS_SUB,
+                Method.SUBTITLES, windows.size, maxLag, trace
+            )?.let { return it }
         }
         return Result.Unreliable(reasons.joinToString("; ").ifEmpty { "eşleşme bulunamadı" })
     }
@@ -213,7 +269,8 @@ internal object DubSyncAnalyzer {
     /** One correlation curve per usable window (subtitle cues vs speech loudness of the dub). */
     private fun subtitleCurves(
         windows: List<Pair<ProbeCapture, ProbeCapture>>,
-        used: MutableList<Int>
+        used: MutableList<Int>,
+        maxLag: Int
     ): List<DoubleArray>? {
         val curves = ArrayList<DoubleArray>()
         for ((index, window) in windows.withIndex()) {
@@ -232,7 +289,7 @@ internal object DubSyncAnalyzer {
             val a = standardize(gaussSmooth(DoubleArray(n) { cues[it].toDouble() }, SUB_SMOOTH_SIGMA)) ?: continue
             val speech = DoubleArray(m) { ln(max((lowMid[it] + mid[it]).toDouble(), MIN_BAND_ENERGY)) }
             val b = standardize(gaussSmooth(speech, SUB_SMOOTH_SIGMA)) ?: continue
-            curves.add(crossCorrelate(a, b, bLead = MAX_LAG))
+            curves.add(crossCorrelate(a, b, bLead = maxLag, maxLag = maxLag))
             used.add(index)
         }
         return curves.takeIf { it.size >= MIN_WINDOWS }
@@ -241,28 +298,41 @@ internal object DubSyncAnalyzer {
     /** One correlation curve per usable window (loudness onsets, mean over the bands). */
     private fun musicCurves(
         windows: List<Pair<ProbeCapture, ProbeCapture>>,
-        used: MutableList<Int>
+        used: MutableList<Int>,
+        maxLag: Int,
+        cache: CurveCache? = null
     ): List<DoubleArray>? {
         val curves = ArrayList<DoubleArray>()
         for ((index, window) in windows.withIndex()) {
             val (orig, dub) = window
-            val ob = orig.bands ?: continue
-            val db = dub.bands ?: continue
-            val n = ob[0].size
-            val m = db[0].size
-            if (n < MIN_USABLE_FRAMES || m < n) continue
-            val perBand = ArrayList<DoubleArray>()
-            for (band in ME_BANDS) {
-                val a = bandFeatures(ob[band], n) ?: continue
-                val b = bandFeatures(db[band], m) ?: continue
-                perBand.add(crossCorrelate(a, b, bLead = MAX_LAG))
+            val curve = if (cache != null && cache.maxLag == maxLag) {
+                if (cache.music.containsKey(orig)) cache.music[orig]
+                else musicCurve(orig, dub, maxLag).also { cache.music[orig] = it }
+            } else {
+                musicCurve(orig, dub, maxLag)
             }
-            if (perBand.isNotEmpty()) {
-                curves.add(mean(perBand))
+            if (curve != null) {
+                curves.add(curve)
                 used.add(index)
             }
         }
         return curves.takeIf { it.size >= MIN_WINDOWS }
+    }
+
+    /** The correlation curve of ONE window (loudness onsets, mean over the bands); null when unusable. */
+    private fun musicCurve(orig: ProbeCapture, dub: ProbeCapture, maxLag: Int): DoubleArray? {
+        val ob = orig.bands ?: return null
+        val db = dub.bands ?: return null
+        val n = ob[0].size
+        val m = db[0].size
+        if (n < MIN_USABLE_FRAMES || m < n) return null
+        val perBand = ArrayList<DoubleArray>()
+        for (band in ME_BANDS) {
+            val a = bandFeatures(ob[band], n) ?: continue
+            val b = bandFeatures(db[band], m) ?: continue
+            perBand.add(crossCorrelate(a, b, bLead = maxLag, maxLag = maxLag))
+        }
+        return if (perBand.isNotEmpty()) mean(perBand) else null
     }
 
     // ---- decision ----------------------------------------------------------------------------
@@ -285,13 +355,13 @@ internal object DubSyncAnalyzer {
         )
     }
 
-    private fun judge(curves: List<DoubleArray>, t: Tuning, label: String, trace: (String) -> Unit): Verdict {
+    private fun judge(curves: List<DoubleArray>, t: Tuning, label: String, maxLag: Int, trace: (String) -> Unit): Verdict {
         val combined = mean(curves)
         val peak = argMax(combined)
         val psr = zScoreAt(combined, peak, t.exclude)
         val support = curves.count { zScoreAt(it, peak, t.exclude) >= t.supportZ }
         val needed = max(3, ceil(curves.size * t.supportFraction).toInt())
-        val lag = (peak - MAX_LAG) + interpolate(combined, peak)
+        val lag = (peak - maxLag) + interpolate(combined, peak)
         trace("$label: tepe ${(lag * FRAME_MS).toInt()}ms psr=${"%.1f".format(psr)} (eşik ${t.minPsr}) destek=$support/${curves.size} (gerek $needed)")
         val reason = when {
             psr < t.minPsr -> "$label: eşleşme belirgin değil (%.1f<%.1f)".format(psr, t.minPsr)
@@ -305,18 +375,18 @@ internal object DubSyncAnalyzer {
      * Music/effects peak close to the subtitle estimate. Accepted only when it is clearly a peak
      * (not just the best of a few dozen noisy values) and not at the edge of the search range.
      */
-    private fun refine(curves: List<DoubleArray>, centerFrames: Double, trace: (String) -> Unit): Double? {
+    private fun refine(curves: List<DoubleArray>, centerFrames: Double, maxLag: Int, trace: (String) -> Unit): Double? {
         val combined = mean(curves)
-        val center = (centerFrames + MAX_LAG).toInt()
+        val center = (centerFrames + maxLag).toInt()
         val lo = max(0, center - REFINE_RADIUS)
         val hi = min(combined.size - 1, center + REFINE_RADIUS)
         var p = lo
         for (i in lo..hi) if (combined[i] > combined[p]) p = i
         val z = zScoreAt(combined, p, ME.exclude)
         val support = curves.count { zScoreAt(it, p, ME.exclude) >= ME.supportZ - 0.5 }
-        trace("ince ayar: ${((p - MAX_LAG) * FRAME_MS)}ms z=${"%.1f".format(z)} destek=$support")
+        trace("ince ayar: ${((p - maxLag) * FRAME_MS)}ms z=${"%.1f".format(z)} destek=$support")
         if (p == lo || p == hi || z < REFINE_MIN_Z || support < REFINE_MIN_SUPPORT) return null
-        return (p - MAX_LAG) + interpolate(combined, p)
+        return (p - maxLag) + interpolate(combined, p)
     }
 
     private fun interpolate(c: DoubleArray, p: Int): Double {
@@ -341,7 +411,8 @@ internal object DubSyncAnalyzer {
         used: List<Int>,
         positionsMs: List<Long>,
         t: Tuning,
-        minZ: Double
+        minZ: Double,
+        maxLag: Int
     ): List<LagPoint> {
         val out = ArrayList<LagPoint>()
         for (k in curves.indices) {
@@ -351,7 +422,7 @@ internal object DubSyncAnalyzer {
             if (peak < 2 || peak > c.size - 3) continue
             val z = zScoreAt(c, peak, t.exclude)
             if (z < minZ) continue
-            val lagFrames = (peak - MAX_LAG) + interpolate(c, peak)
+            val lagFrames = (peak - maxLag) + interpolate(c, peak)
             out.add(LagPoint(positionsMs[used[k]].toDouble(), lagFrames * FRAME_MS, z))
         }
         return out
@@ -360,10 +431,10 @@ internal object DubSyncAnalyzer {
     /**
      * Line lag = offset + slope * position through the most points (every pair of points proposes a
      * line, the one that most points sit on wins), then least squares over the points on it.
-     * null when fewer than [DRIFT_MIN_POINTS] agree or they all come from one stretch of the film.
+     * null when fewer than [minPoints] agree or they all come from one stretch of the film.
      */
-    private fun fitLine(points: List<LagPoint>, tolMs: Double): LineFit? {
-        if (points.size < DRIFT_MIN_POINTS) return null
+    private fun fitLine(points: List<LagPoint>, tolMs: Double, minPoints: Int): LineFit? {
+        if (points.size < minPoints) return null
         var best: List<LagPoint> = emptyList()
         for (i in points.indices) {
             for (j in i + 1 until points.size) {
@@ -376,7 +447,7 @@ internal object DubSyncAnalyzer {
                 if (onLine.size > best.size) best = onLine
             }
         }
-        if (best.size < DRIFT_MIN_POINTS) return null
+        if (best.size < minPoints) return null
         if (best.maxOf { it.posMs } - best.minOf { it.posMs } < DRIFT_MIN_SPAN_MS) return null
         val mx = best.sumOf { it.posMs } / best.size
         val my = best.sumOf { it.lagMs } / best.size
@@ -401,11 +472,13 @@ internal object DubSyncAnalyzer {
         t: Tuning,
         minZ: Double,
         tolMs: Double,
+        minPoints: Int,
         method: Method,
         windowCount: Int,
+        maxLag: Int,
         trace: (String) -> Unit
     ): Result? {
-        val fit = fitLine(lagPoints(curves, used, positionsMs, t, minZ), tolMs)
+        val fit = fitLine(lagPoints(curves, used, positionsMs, t, minZ, maxLag), tolMs, minPoints)
         trace("kayma doğrusu (${method.label}): ${fit?.describe()}")
         if (fit == null) return null
         val centerMs = fit.inliers.sumOf { it.posMs } / fit.inliers.size
@@ -429,6 +502,109 @@ internal object DubSyncAnalyzer {
                 windows = windowCount
             )
         }
+    }
+
+    // ---- blocks ------------------------------------------------------------------------------
+
+    /**
+     * Block mode (long films): ONE block is a single long stretch of the original and the matching
+     * (wider) stretch of the dub, correlated on its own. Its peak is the lag at that film position
+     * ([centerMs]). null when the audio is unusable or the peak sits on the edge of the range (that is
+     * the limit of the search, not a measurement). Weak blocks ([BlockPoint.z] < [BLOCK_MIN_Z]) are
+     * returned as they are; the caller keeps only the trusted ones for [analyzeBlocks].
+     */
+    fun blockPoint(original: ProbeCapture, dub: ProbeCapture, centerMs: Double, maxLag: Int = MAX_LAG): BlockPoint? {
+        val c = musicCurve(original, dub, maxLag) ?: return null
+        val peak = argMax(c)
+        if (peak < 2 || peak > c.size - 3) return null
+        val z = zScoreAt(c, peak, ME.exclude)
+        val lagFrames = (peak - maxLag) + interpolate(c, peak)
+        return BlockPoint(centerMs, lagFrames * FRAME_MS, z)
+    }
+
+    /**
+     * The trusted blocks ([points], z >= [BLOCK_MIN_Z]; [total] = blocks planned) say: one constant
+     * shift ([Result.Ok]), a straight line ([Result.Drift], another speed), a single wrong block that is
+     * dropped when there are many blocks, or none of these ([Result.Jump]: a cut / different edit).
+     */
+    fun analyzeBlocks(points: List<BlockPoint>, total: Int, trace: (String) -> Unit = {}): Result {
+        if (points.size < 2) return Result.Unreliable("yeterli güvenilir blok yok (${points.size}/$total)")
+        val pts = points.sortedBy { it.posMs }
+        classifyBlocks(pts, total, trace)?.let { return it }
+        if (pts.size >= BLOCK_OUTLIER_MIN_POINTS) {
+            val (slope, icpt) = leastSquares(pts)
+            val worst = pts.indices.maxByOrNull { abs(pts[it].lagMs - (icpt + slope * pts[it].posMs)) }
+            if (worst != null) {
+                val rest = pts.filterIndexed { i, _ -> i != worst }
+                classifyBlocks(rest, total, trace)?.let {
+                    trace("aykırı blok atıldı: ~${(pts[worst].posMs / 60_000).toInt()}. dk (${pts[worst].lagMs.toInt()} ms)")
+                    return it
+                }
+            }
+        }
+        return Result.Jump(pts, total)
+    }
+
+    private fun classifyBlocks(pts: List<BlockPoint>, total: Int, trace: (String) -> Unit): Result? {
+        val meanZ = pts.sumOf { it.z } / pts.size
+        val med = median(pts.map { it.lagMs })
+        if (pts.all { abs(it.lagMs - med) <= BLOCK_TOL_MS }) {
+            return Result.Ok(
+                lagMs = Math.round(med).toInt(),
+                method = Method.MUSIC_EFFECTS_BLOCKS,
+                precise = true,
+                psr = meanZ,
+                support = pts.size,
+                windows = total
+            )
+        }
+        if (pts.size >= 3) {
+            val (slope, icpt) = leastSquares(pts)
+            val worst = pts.maxOf { abs(it.lagMs - (icpt + slope * it.posMs)) }
+            trace("blok doğrusu: eğim=${"%.5f".format(slope)} ofset=${icpt.toInt()}ms en büyük sapma=${worst.toInt()}ms")
+            if (worst <= BLOCK_FIT_TOL_MS && abs(slope) <= DRIFT_MAX_SLOPE) {
+                val span = pts.maxOf { it.posMs } - pts.minOf { it.posMs }
+                if (abs(slope) * span < DRIFT_MIN_TOTAL_MS) {
+                    val meanX = pts.sumOf { it.posMs } / pts.size
+                    return Result.Ok(
+                        lagMs = Math.round(icpt + slope * meanX).toInt(),
+                        method = Method.MUSIC_EFFECTS_BLOCKS,
+                        precise = true,
+                        psr = meanZ,
+                        support = pts.size,
+                        windows = total
+                    )
+                }
+                return Result.Drift(
+                    slope = slope,
+                    offsetMs = Math.round(icpt).toInt(),
+                    method = Method.MUSIC_EFFECTS_BLOCKS,
+                    inliers = pts.size,
+                    windows = total
+                )
+            }
+        }
+        return null
+    }
+
+    /** Least-squares line lag = intercept + slope * position; returns (slope, intercept). */
+    private fun leastSquares(pts: List<BlockPoint>): Pair<Double, Double> {
+        val mx = pts.sumOf { it.posMs } / pts.size
+        val my = pts.sumOf { it.lagMs } / pts.size
+        var sxx = 0.0
+        var sxy = 0.0
+        for (p in pts) {
+            sxx += (p.posMs - mx) * (p.posMs - mx)
+            sxy += (p.posMs - mx) * (p.lagMs - my)
+        }
+        val slope = if (sxx > 1e-9) sxy / sxx else 0.0
+        return slope to (my - slope * mx)
+    }
+
+    private fun median(values: List<Double>): Double {
+        val v = values.sorted()
+        val n = v.size
+        return if (n % 2 == 1) v[n / 2] else (v[n / 2 - 1] + v[n / 2]) / 2.0
     }
 
     // ---- features ----------------------------------------------------------------------------
@@ -505,7 +681,7 @@ internal object DubSyncAnalyzer {
     // ---- cross-correlation ---------------------------------------------------------------------
 
     /**
-     * r[k + MAX_LAG] = sum_n a[n] * b[n + k + bLead] / N, for k in -MAX_LAG..MAX_LAG, N = a.size.
+     * r[k + maxLag] = sum_n a[n] * b[n + k + bLead] / N, for k in -MAX_LAG..MAX_LAG, N = a.size.
      *
      * [bLead] = how many frames earlier than [a] the signal [b] starts. With the dub captured
      * MAX_LAG frames early and MAX_LAG frames long (bLead = MAX_LAG, b.size >= a.size + 2 * MAX_LAG)
@@ -513,7 +689,7 @@ internal object DubSyncAnalyzer {
      * bLead = 0 and equal lengths this is the plain correlation: at large lags only a short stretch
      * overlaps, and the full-length divisor keeps the noise from blowing up there.
      */
-    internal fun crossCorrelate(a: DoubleArray, b: DoubleArray, bLead: Int = 0): DoubleArray {
+    internal fun crossCorrelate(a: DoubleArray, b: DoubleArray, bLead: Int = 0, maxLag: Int = MAX_LAG): DoubleArray {
         var nfft = 1
         while (nfft < a.size + b.size) nfft = nfft shl 1
         val ar = a.copyOf(nfft)
@@ -532,9 +708,9 @@ internal object DubSyncAnalyzer {
         fft(cr, ci, inverse = true)
 
         val norm = min(a.size, b.size).toDouble()
-        val out = DoubleArray(2 * MAX_LAG + 1)
+        val out = DoubleArray(2 * maxLag + 1)
         for (idx in out.indices) {
-            val k = idx - MAX_LAG + bLead
+            val k = idx - maxLag + bLead
             out[idx] = cr[((k % nfft) + nfft) % nfft] / norm
         }
         return out
