@@ -37,6 +37,11 @@ import kotlin.math.abs
 private const val DUB_SYNC_TAG = "DubSync"
 
 /** Films shorter than this are not measured (the dub side starts 15 s earlier, and there is too little music). */
+/** Automatic runs wait this long after the player is ready before measuring. */
+private const val AUTO_SYNC_SETTLE_MS = 10_000L
+
+/** An automatic run that finds nothing is tried once more after this long (the sources are settled by then). */
+private const val AUTO_SYNC_RETRY_DELAY_MS = 30_000L
 private const val SYNC_MIN_DURATION_MS = 8 * 60_000L
 
 // Where and how much is read (5 x 15 s first, 10 x 20 s when that gave nothing) is decided in
@@ -170,10 +175,7 @@ private class SyncOutcome(
     /** Set when the first window already showed a known speed difference: the rest was skipped. */
     val earlyRatio: Double? = null,
     /** Length of the video file as the probes saw it (ms), -1 unknown. */
-    val videoDurationMs: Long = -1L,
-    /** Windows whose original / dub side could not be read (for the failure message). */
-    val failedOriginal: Int = 0,
-    val failedDub: Int = 0
+    val videoDurationMs: Long = -1L
 )
 
 /** Stretches the dub by [known] and measures what is left (a plain constant shift again). */
@@ -217,7 +219,9 @@ private fun PlayerRuntimeController.startDubSync(
     autoStretched: Boolean = false,
     knownDurationMs: Long? = null,
     /** True when this run follows a refinement of the ratio: it is refined at most once. */
-    refined: Boolean = false
+    refined: Boolean = false,
+    /** True for the one repeat of an automatic run that found nothing. */
+    autoRetried: Boolean = false
 ) {
     val player = _exoPlayer ?: return
     if (dubSyncJob?.isActive == true) {
@@ -240,6 +244,13 @@ private fun PlayerRuntimeController.startDubSync(
     ).show()
 
     dubSyncJob = scope.launch {
+        // Automatic runs start right when the dub is attached: the main player, the dub source and the
+        // film source are all still busy. Wait until the player is ready plus a short settle time, so the
+        // probes do not compete with it. A stretch restart is already settled.
+        if (silent && !autoStretched && !autoRetried) {
+            awaitPlayerReady(player)
+            delay(AUTO_SYNC_SETTLE_MS)
+        }
         val durationMs = awaitFilmDuration(player, knownDurationMs)
         if (durationMs == null || durationMs < SYNC_MIN_DURATION_MS) {
             Log.i(DUB_SYNC_TAG, "not measured: film duration=$durationMs")
@@ -301,10 +312,7 @@ private fun PlayerRuntimeController.startDubSync(
                     } + " elapsed=${SystemClock.elapsedRealtime() - runStartedAt}ms"
                 )
             }
-            // The planned places, then a few reserve ones: a stretch that cannot be read is replaced, so a
-            // failed read does not leave fewer than the three windows the analysis needs.
-            val planned = DubSyncPlan.select(candidates!!, densities, profile)
-            return DubSyncPlan.withReserve(candidates!!, densities, planned)
+            return DubSyncPlan.select(candidates!!, densities, profile)
         }
 
         /** One measurement: [profile].count stretches of [profile].windowMs, in reading order. */
@@ -336,8 +344,6 @@ private fun PlayerRuntimeController.startDubSync(
                 // Film position (centre of the stretch) of each entry of [windows]: a drift needs it.
                 val positions = ArrayList<Long>()
                 var failed = 0
-                var originalFailed = 0
-                var dubFailed = 0
                 var best: DubSyncAnalyzer.Result.Ok? = null
                 var earlyRatio: Double? = null
                 var earlyDone = !earlyCheck
@@ -346,8 +352,6 @@ private fun PlayerRuntimeController.startDubSync(
                 var last: DubSyncAnalyzer.Result = DubSyncAnalyzer.Result.Unreliable("yeterli ses penceresi yok")
 
                 for (i in starts.indices) {
-                    // Enough readable windows: the reserve places are not needed.
-                    if (windows.size >= profile.count) break
                     // New MediaSource per probe; no cache key so nothing lands in the media cache. No
                     // subtitleConfigurations are passed on purpose: only subtitles inside the media count.
                     val original = async {
@@ -382,8 +386,6 @@ private fun PlayerRuntimeController.startDubSync(
                         positions.add(starts[i] + winMs / 2)
                     } else {
                         failed++
-                        if (o == null) originalFailed++
-                        if (d == null) dubFailed++
                     }
                     Log.i(
                         DUB_SYNC_TAG,
@@ -392,8 +394,8 @@ private fun PlayerRuntimeController.startDubSync(
                             "elapsed=${SystemClock.elapsedRealtime() - runStartedAt}ms"
                     )
 
-                    // Nothing readable at all after three tries (reserve places included): no point in going on.
-                    if (windows.isEmpty() && failed >= 3) break
+                    // Nothing readable at all: no point in trying further positions.
+                    if (windows.isEmpty() && failed >= 2) break
 
                     // The earliest and the latest dense place are read first. When the audio of both is readable
                     // but neither shows a clear peak within +-15 s, the shift is somewhere else: the lengths of
@@ -464,9 +466,7 @@ private fun PlayerRuntimeController.startDubSync(
                     windowsUsed = windows.size,
                     elapsedMs = SystemClock.elapsedRealtime() - runStartedAt,
                     earlyRatio = earlyRatio,
-                    videoDurationMs = videoDurationMs,
-                    failedOriginal = originalFailed,
-                    failedDub = dubFailed
+                    videoDurationMs = videoDurationMs
                 )
             }
         }
@@ -532,11 +532,11 @@ private fun PlayerRuntimeController.startDubSync(
             }
             // No known speed pair: the same again, with more and longer stretches.
             if (SystemClock.elapsedRealtime() - runStartedAt < DubSyncPlan.TOTAL_BUDGET_MS) {
-                // Shown in automatic runs too: otherwise nothing says the measurement is still going.
+                // Shown in automatic runs too, so it is clear the measurement is still working.
                 Toast.makeText(
                     context,
                     "Sonuç çıkmadı, ${DubSyncPlan.WIDE.count} pencere × ${DubSyncPlan.WIDE.windowMs / 1000} sn ile yeniden deneniyor…",
-                    Toast.LENGTH_LONG
+                    Toast.LENGTH_SHORT
                 ).show()
                 val wide = runPass(DubSyncPlan.WIDE, earlyCheck = false)
                 Log.i(DUB_SYNC_TAG, "done (${DubSyncPlan.WIDE.label}): windows=${wide.windowsUsed} elapsed=${wide.elapsedMs}ms result=${wide.result}")
@@ -546,9 +546,7 @@ private fun PlayerRuntimeController.startDubSync(
                     windowsUsed = outcome.windowsUsed + wide.windowsUsed,
                     elapsedMs = SystemClock.elapsedRealtime() - runStartedAt,
                     earlyRatio = null,
-                    videoDurationMs = wide.videoDurationMs.takeIf { it > 0L } ?: outcome.videoDurationMs,
-                    failedOriginal = outcome.failedOriginal + wide.failedOriginal,
-                    failedDub = outcome.failedDub + wide.failedDub
+                    videoDurationMs = wide.videoDurationMs.takeIf { it > 0L } ?: outcome.videoDurationMs
                 )
             }
         }
@@ -635,14 +633,28 @@ private fun PlayerRuntimeController.startDubSync(
                     if (!silent) Toast.makeText(context, "Uzatma sonuç vermedi, geri alındı ($reason). Elle ayarlayın.", Toast.LENGTH_LONG).show()
                     return@launch
                 }
+                // An automatic run that found nothing is repeated once: by then the sources are settled
+                // (a manual try a little later usually works). Not when a result exists meanwhile.
+                if (silent && !autoRetried) {
+                    Toast.makeText(
+                        context,
+                        "Sonuç çıkmadı, ${AUTO_SYNC_RETRY_DELAY_MS / 1000} sn sonra yeniden denenecek…",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    scope.launch {
+                        delay(AUTO_SYNC_RETRY_DELAY_MS)
+                        if (currentStreamUrl != streamUrl || streamExternalAudios.none { it.url == audio.url }) return@launch
+                        if (DubSyncMemory.get(context, memoryKey) != null) return@launch
+                        Log.i(DUB_SYNC_TAG, "automatic run found nothing ($reason): trying once more")
+                        startDubSync(audio, silent = true, autoRetried = true)
+                    }
+                    return@launch
+                }
                 // Not remembered: a failed measurement says nothing about the shift.
                 val (video, dub) = lengths()
                 val speedNote = if (video != null && dub != null) DubSpeed.explain(dubMs = dub, videoMs = video) else null
                 val suffix = speedNote?.let { " — $it" }.orEmpty()
-                val readNote = if (outcome.failedOriginal + outcome.failedDub > 0) {
-                    "; okunan ${outcome.windowsUsed}, okunamayan: orijinal ${outcome.failedOriginal} / dublaj ${outcome.failedDub}"
-                } else ""
-                Toast.makeText(context, "Otomatik senkron güvenilir değil, elle ayarlayın ($reason$readNote)$suffix", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "Otomatik senkron güvenilir değil, elle ayarlayın ($reason)$suffix", Toast.LENGTH_LONG).show()
             }
         }
     }
