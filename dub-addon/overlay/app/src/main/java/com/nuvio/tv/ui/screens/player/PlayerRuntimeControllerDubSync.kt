@@ -170,7 +170,10 @@ private class SyncOutcome(
     /** Set when the first window already showed a known speed difference: the rest was skipped. */
     val earlyRatio: Double? = null,
     /** Length of the video file as the probes saw it (ms), -1 unknown. */
-    val videoDurationMs: Long = -1L
+    val videoDurationMs: Long = -1L,
+    /** Windows whose original / dub side could not be read (for the failure message). */
+    val failedOriginal: Int = 0,
+    val failedDub: Int = 0
 )
 
 /** Stretches the dub by [known] and measures what is left (a plain constant shift again). */
@@ -298,7 +301,10 @@ private fun PlayerRuntimeController.startDubSync(
                     } + " elapsed=${SystemClock.elapsedRealtime() - runStartedAt}ms"
                 )
             }
-            return DubSyncPlan.select(candidates!!, densities, profile)
+            // The planned places, then a few reserve ones: a stretch that cannot be read is replaced, so a
+            // failed read does not leave fewer than the three windows the analysis needs.
+            val planned = DubSyncPlan.select(candidates!!, densities, profile)
+            return DubSyncPlan.withReserve(candidates!!, densities, planned)
         }
 
         /** One measurement: [profile].count stretches of [profile].windowMs, in reading order. */
@@ -330,6 +336,8 @@ private fun PlayerRuntimeController.startDubSync(
                 // Film position (centre of the stretch) of each entry of [windows]: a drift needs it.
                 val positions = ArrayList<Long>()
                 var failed = 0
+                var originalFailed = 0
+                var dubFailed = 0
                 var best: DubSyncAnalyzer.Result.Ok? = null
                 var earlyRatio: Double? = null
                 var earlyDone = !earlyCheck
@@ -338,6 +346,8 @@ private fun PlayerRuntimeController.startDubSync(
                 var last: DubSyncAnalyzer.Result = DubSyncAnalyzer.Result.Unreliable("yeterli ses penceresi yok")
 
                 for (i in starts.indices) {
+                    // Enough readable windows: the reserve places are not needed.
+                    if (windows.size >= profile.count) break
                     // New MediaSource per probe; no cache key so nothing lands in the media cache. No
                     // subtitleConfigurations are passed on purpose: only subtitles inside the media count.
                     val original = async {
@@ -372,6 +382,8 @@ private fun PlayerRuntimeController.startDubSync(
                         positions.add(starts[i] + winMs / 2)
                     } else {
                         failed++
+                        if (o == null) originalFailed++
+                        if (d == null) dubFailed++
                     }
                     Log.i(
                         DUB_SYNC_TAG,
@@ -380,8 +392,8 @@ private fun PlayerRuntimeController.startDubSync(
                             "elapsed=${SystemClock.elapsedRealtime() - runStartedAt}ms"
                     )
 
-                    // Nothing readable at all: no point in trying further positions.
-                    if (windows.isEmpty() && failed >= 2) break
+                    // Nothing readable at all after three tries (reserve places included): no point in going on.
+                    if (windows.isEmpty() && failed >= 3) break
 
                     // The earliest and the latest dense place are read first. When the audio of both is readable
                     // but neither shows a clear peak within +-15 s, the shift is somewhere else: the lengths of
@@ -452,7 +464,9 @@ private fun PlayerRuntimeController.startDubSync(
                     windowsUsed = windows.size,
                     elapsedMs = SystemClock.elapsedRealtime() - runStartedAt,
                     earlyRatio = earlyRatio,
-                    videoDurationMs = videoDurationMs
+                    videoDurationMs = videoDurationMs,
+                    failedOriginal = originalFailed,
+                    failedDub = dubFailed
                 )
             }
         }
@@ -518,13 +532,12 @@ private fun PlayerRuntimeController.startDubSync(
             }
             // No known speed pair: the same again, with more and longer stretches.
             if (SystemClock.elapsedRealtime() - runStartedAt < DubSyncPlan.TOTAL_BUDGET_MS) {
-                if (!silent) {
-                    Toast.makeText(
-                        context,
-                        "Sonuç çıkmadı, ${DubSyncPlan.WIDE.count} pencere × ${DubSyncPlan.WIDE.windowMs / 1000} sn ile yeniden deneniyor…",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
+                // Shown in automatic runs too: otherwise nothing says the measurement is still going.
+                Toast.makeText(
+                    context,
+                    "Sonuç çıkmadı, ${DubSyncPlan.WIDE.count} pencere × ${DubSyncPlan.WIDE.windowMs / 1000} sn ile yeniden deneniyor…",
+                    Toast.LENGTH_LONG
+                ).show()
                 val wide = runPass(DubSyncPlan.WIDE, earlyCheck = false)
                 Log.i(DUB_SYNC_TAG, "done (${DubSyncPlan.WIDE.label}): windows=${wide.windowsUsed} elapsed=${wide.elapsedMs}ms result=${wide.result}")
                 if (currentStreamUrl != streamUrl || streamExternalAudios.none { it.url == audio.url }) return@launch
@@ -533,7 +546,9 @@ private fun PlayerRuntimeController.startDubSync(
                     windowsUsed = outcome.windowsUsed + wide.windowsUsed,
                     elapsedMs = SystemClock.elapsedRealtime() - runStartedAt,
                     earlyRatio = null,
-                    videoDurationMs = wide.videoDurationMs.takeIf { it > 0L } ?: outcome.videoDurationMs
+                    videoDurationMs = wide.videoDurationMs.takeIf { it > 0L } ?: outcome.videoDurationMs,
+                    failedOriginal = outcome.failedOriginal + wide.failedOriginal,
+                    failedDub = outcome.failedDub + wide.failedDub
                 )
             }
         }
@@ -624,7 +639,10 @@ private fun PlayerRuntimeController.startDubSync(
                 val (video, dub) = lengths()
                 val speedNote = if (video != null && dub != null) DubSpeed.explain(dubMs = dub, videoMs = video) else null
                 val suffix = speedNote?.let { " — $it" }.orEmpty()
-                Toast.makeText(context, "Otomatik senkron güvenilir değil, elle ayarlayın ($reason)$suffix", Toast.LENGTH_LONG).show()
+                val readNote = if (outcome.failedOriginal + outcome.failedDub > 0) {
+                    "; okunan ${outcome.windowsUsed}, okunamayan: orijinal ${outcome.failedOriginal} / dublaj ${outcome.failedDub}"
+                } else ""
+                Toast.makeText(context, "Otomatik senkron güvenilir değil, elle ayarlayın ($reason$readNote)$suffix", Toast.LENGTH_LONG).show()
             }
         }
     }

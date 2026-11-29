@@ -85,6 +85,17 @@ class DubSyncPlanTest {
         assertEquals(3, DubSyncPlan.select(starts, listOf(1.0, 2.0, 3.0), DubSyncPlan.FAST).size)
     }
 
+    @Test
+    fun reservePlacesAreTheDensestOnesNotChosen() {
+        val starts = (0 until 14).map { 100_000L + it * 100_000L }
+        val scores = starts.indices.map { it.toDouble() }
+        val chosen = listOf(starts[0], starts[13], starts[6], starts[9], starts[3])
+        val all = DubSyncPlan.withReserve(starts, scores, chosen)
+        assertEquals(chosen, all.take(5))
+        assertEquals(listOf(starts[12], starts[11], starts[10]), all.drop(5))
+        assertEquals(all.size, all.toSet().size)
+    }
+
     // ---- density ----
 
     private fun capture(frames: Int, hits: Boolean, silent: Boolean = false): ProbeCapture {

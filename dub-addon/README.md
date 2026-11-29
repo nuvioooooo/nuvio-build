@@ -101,7 +101,9 @@ Mantık `DubSyncPlan.kt` içindedir (Android'siz, birim testli). Tüm sabitler o
 - **ilk pencere = en erken yoğun yer, son pencere = en geç yoğun yer** (taban çizgisi en uzun olur: sabit gecikme ve eğim en net görünür),
 - aradakiler ikisinin arasına eşit aralıkla yayılır; okuma sırası uçlar önce, sonra ortadır (3. pencerede eğim zaten uydurulabilir),
 - "yoğun" = en yoğun yerlerin ortalamasının en az yarısı; hiç örnek okunamazsa yerler ilk adaydan son adaya yayılır.
-Yalnızca ağır olan orijinal taraf bu pencereler kadar okunur.
+Yalnızca ağır olan orijinal taraf bu pencereler kadar okunur. Okunamayan bir pencerenin yerine en yoğun 3 yedek yerden biri okunur
+(`DubSyncPlan.withReserve`), böylece tek tük okuma hatası analiz için gereken 3 pencereyi eksik bırakmaz. Başarısız ölçüm mesajında
+okunan pencere sayısı ve orijinal/dublaj tarafında kaç okuma başarısız olduğu yazılır.
 
 **Karar sırası** (`PlayerRuntimeControllerDubSync.kt`):
 1. **Önce ses kayması.** 5 pencere × 15 sn ölçülür (en çok ~1 dk; süre dolarsa ≥3 pencereyle analiz edilir). Sabit kayma → uygulanır.
@@ -113,7 +115,7 @@ Yalnızca ağır olan orijinal taraf bu pencereler kadar okunur.
    yalnızca ses kaymasına bakıldıktan sonra devreye girer; ilk iki pencere net bir tepe veriyorsa süre hiç dikkate alınmaz.
 3. 5 pencere bitti ve ses yetmediyse aynı pencerelerle **gömülü altyazı** denenir (her profilde ikinci plan olarak kalır).
 4. Hâlâ sonuç yoksa: süreler okunur, bilinen hız çiftiyse uzat + yeniden ölç; değilse **geniş profil**: 10 pencere × 20 sn
-   (aynı dublaj yoğunluk haritasından, yine ses önce, altyazı yedek).
+   (aynı dublaj yoğunluk haritasından, yine ses önce, altyazı yedek). Geçiş otomatik modda da "Sonuç çıkmadı, 10 pencere × 20 sn ile yeniden deneniyor…" mesajıyla bildirilir.
 5. O da sonuç vermezse "elle ayarlayın" (mesajda süre farkı yazılır).
 
 Uzatılmış dublajın yeniden ölçümü de aynı akıştan geçer (süre kontrolü atlanır; sonuç gelmezse uzatma geri alınır).

@@ -134,6 +134,19 @@ internal object DubSyncPlan {
         return readingOrder(chosen.sorted().map { starts[it] })
     }
 
+    /** Extra places kept in reserve: read instead when a stretch cannot be read (a failed read must not leave too few windows). */
+    const val RESERVE = 3
+
+    /** [chosen] followed by up to [extra] more candidates, the densest first. */
+    fun withReserve(starts: List<Long>, scores: List<Double?>, chosen: List<Long>, extra: Int = RESERVE): List<Long> {
+        val rest = starts.indices
+            .filter { starts[it] !in chosen }
+            .sortedWith(compareByDescending<Int> { scores.getOrNull(it) ?: -1.0 }.thenBy { it })
+            .take(extra)
+            .map { starts[it] }
+        return chosen + rest
+    }
+
     /** Both ends first, then always the point farthest from all chosen so far: any prefix is spread over the film. */
     fun <T> readingOrder(items: List<T>): List<T> {
         val n = items.size
