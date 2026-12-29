@@ -345,6 +345,15 @@ def hook_audio_overlay():
     write(rel, s)
 
 
+def hook_player_screen():
+    rel = PLAYER + "PlayerScreen.kt"
+    s = read(rel)
+    # senkron yüzdesi göstergesi: ses menüsünün hemen önüne, kök Box içine
+    s, _ = insert_before_line(s, r"^[ \t]*AudioSelectionOverlay\([ \t]*$", "DubSyncProgressBadge()",
+                              "AudioSelectionOverlay çağrısı")
+    write(rel, s)
+
+
 HOOKS = [
     ("ExternalExtensionRunner", hook_runner),
     ("PlayerMediaSourceFactory", hook_media_source_factory),
@@ -353,6 +362,7 @@ HOOKS = [
     ("PlayerRuntimeControllerStreams", hook_streams),
     ("PlayerRuntimeControllerTracks", hook_tracks),
     ("AudioSelectionOverlay", hook_audio_overlay),
+    ("PlayerScreen", hook_player_screen),
 ]
 
 for name, fn in HOOKS:

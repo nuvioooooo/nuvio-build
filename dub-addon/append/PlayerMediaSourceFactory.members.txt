@@ -54,7 +54,7 @@
     /**
      * Dublaj seslerini ana kaynakla birleştirir. Başka hızdaki (25 fps PAL / 23.976 fps film)
      * dublaj film zamanına çevrilir; sesi DubStretchAudioSink uzatır. Normal dublaja dokunulmaz.
-     * clipDurations: kısa kaynak oynatmayı kilitlemesin.
+     * clipDurations kapalı: film süresi videonunkidir; kısa dublaj filmin sonunu kesmez.
      */
     internal fun mergeDubAudios(
         context: Context,
@@ -68,5 +68,5 @@
         }
         Log.i(LOG_TAG, "EXTERNAL_AUDIO: requested=${externalAudios.size} built=${audioSources.size}")
         if (audioSources.isEmpty()) return base
-        return androidx.media3.exoplayer.source.MergingMediaSource(false, true, base, *audioSources.toTypedArray())
+        return androidx.media3.exoplayer.source.MergingMediaSource(false, false, base, *audioSources.toTypedArray())
     }

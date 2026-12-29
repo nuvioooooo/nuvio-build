@@ -15,6 +15,7 @@ import com.nuvio.tv.core.dub.DubSpeed
 import com.nuvio.tv.core.dub.DubStretch
 import com.nuvio.tv.core.dub.DubSyncAnalyzer
 import com.nuvio.tv.core.dub.DubSyncPlan
+import com.nuvio.tv.core.dub.DubSyncProgress
 import com.nuvio.tv.core.dub.ProbeCapture
 import com.nuvio.tv.domain.model.ExternalAudio
 import kotlinx.coroutines.Deferred
@@ -291,6 +292,7 @@ private fun PlayerRuntimeController.startDubSync(
         Toast.LENGTH_LONG
     ).show()
 
+    val progress = DubSyncProgress.start()
     dubSyncJob = scope.launch {
         // Automatic runs start right when the dub is attached: the main player, the dub source and the
         // film source are all still busy. Wait until the player is ready plus a short settle time, so the
@@ -328,6 +330,7 @@ private fun PlayerRuntimeController.startDubSync(
             if (candidates == null) {
                 val starts = DubSyncPlan.candidateStarts(durationMs)
                 val gate = Semaphore(DubSyncPlan.SCAN_PARALLEL)
+                var scannedCount = 0
                 val scores = withTimeoutOrNull(SCAN_TOTAL_TIMEOUT_MS) {
                     coroutineScope {
                         starts.map { start ->
@@ -345,7 +348,7 @@ private fun PlayerRuntimeController.startDubSync(
                                             timeoutMs = SCAN_SAMPLE_TIMEOUT_MS
                                         )?.let { DubStretch.toFilmTime(it, stretch, frames) }
                                         DubSyncPlan.onsetDensity(sample)
-                                    }
+                                    }.also { DubSyncProgress.scanned(progress, ++scannedCount, starts.size) }
                                 }
                             }
                         }.awaitAll()
@@ -437,6 +440,7 @@ private fun PlayerRuntimeController.startDubSync(
                     dubWindow(i)
                     if (i + 1 < queue.size) dubWindow(i + 1)
                     val o = original.await()
+                    DubSyncProgress.windows(progress, 2 * i + 1, queue.size)
                     if (o != null && o.sourceDurationMs > 0L) videoDurationMs = o.sourceDurationMs
                     val read = dubWindow(i).await()
                     dubJobs.remove(i)
@@ -460,6 +464,8 @@ private fun PlayerRuntimeController.startDubSync(
                             "origAudio=${o?.bands != null} embeddedSubtitle=${o?.cueActivity != null} dub=${d != null} " +
                             "dubComplete=${read.complete} elapsed=${SystemClock.elapsedRealtime() - runStartedAt}ms"
                     )
+
+                    DubSyncProgress.windows(progress, 2 * i + 2, queue.size)
 
                     // Nothing readable at all: no point in trying further positions.
                     if (windows.isEmpty() && failed >= 3) break
@@ -600,6 +606,8 @@ private fun PlayerRuntimeController.startDubSync(
         }
         Log.i(DUB_SYNC_TAG, "done: windows=${outcome.windowsUsed} elapsed=${outcome.elapsedMs}ms result=${outcome.result}")
 
+        DubSyncProgress.finished(progress)
+
         // A run that follows a stretch: the player was rebuilt a moment ago. Let it settle (and select
         // the dub again) so the delay lands on the right track.
         if (autoStretched) awaitPlayerReady(player)
@@ -722,6 +730,8 @@ private fun PlayerRuntimeController.startDubSync(
             }
         }
     }
+    // Every way out of the run (result, early return, cancel) takes the label away.
+    dubSyncJob?.invokeOnCompletion { DubSyncProgress.end(progress) }
 }
 
 /**
