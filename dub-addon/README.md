@@ -82,7 +82,7 @@ gömülü altyazı varsa ses aşaması atlanır (`skipAudio`), doğrudan altyaz�
 **Toast** hangi kademenin çalıştığını gösterir: `[müzik/efekt, 24 sn]`, `[gömülü altyazı – ses yetersizdi, 31 sn]`,
 `[gömülü altyazı + müzik/efekt, 31 sn]`.
 
-**Bilinen bedel:** ses kesin sonuç vermezse altyazıya geçmeden önce profilin tüm pencereleri (hızlı profilde 5) okunur; eskiden altyazı
+**Bilinen bedel:** ses kesin sonuç vermezse altyazıya geçmeden önce 5 pencerenin tümü okunur; eskiden altyazı
 3. pencerede sonuç verirse ölçüm orada biterdi. Ses tek başına karar verdiği için eşikler (`minPsr`, destek oranı) eskisi
 gibi sıkı tutuldu; altyazı artık yanlış bir ses tepesini yakalayan ikinci bir kontrol değildir.
 
@@ -92,7 +92,7 @@ ses yetersiz → altyazı yalnızca yedek (`subtitleFallback = false` iken sonu�
 Çalıştırmak için Nuvio klasöründe `./gradlew :app:testFullDebugUnitTest --tests "*DubSyncAnalyzerTest"` (görev adı
 flavor'a göre değişebilir).
 
-## Ölçüm planı: hızlı profil (5 × 15 sn), sonuç çıkmazsa geniş profil (10 × 20 sn)
+## Ölçüm planı: 5 pencere × 15 sn
 Mantık `DubSyncPlan.kt` içindedir (Android'siz, birim testli). Tüm sabitler orada.
 
 **Pencerelerin yeri dublajdan seçilir.** Dublaj küçük bir ses dosyası olduğundan önce filmin %10–%88 aralığında 14 yerinden
@@ -107,7 +107,7 @@ Yalnızca ağır olan orijinal taraf bu pencereler kadar okunur.
 oturmamıştır (elle denemede sonuç çıkmasının nedeni budur). Bu yüzden otomatik ölçüm oynatıcı hazır olduktan sonra
 `AUTO_SYNC_SETTLE_MS` (10 sn) bekler. Hâlâ sonuç çıkmazsa `AUTO_SYNC_RETRY_DELAY_MS` (30 sn) sonra bir kez daha denenir
 (ekranda "30 sn sonra yeniden denenecek…" yazar; araya sonuç girdiyse ya da akış değiştiyse denenmez). İkinci denemede bekleme
-tekrarlanmaz. Geniş tur (10 × 20 sn) mesajı otomatik modda da gösterilir.
+tekrarlanmaz.
 
 **Karar sırası** (`PlayerRuntimeControllerDubSync.kt`):
 1. **Önce ses kayması.** 5 pencere × 15 sn ölçülür (en çok ~1 dk; süre dolarsa ≥3 pencereyle analiz edilir). Sabit kayma → uygulanır.
@@ -117,16 +117,15 @@ tekrarlanmaz. Geniş tur (10 × 20 sn) mesajı otomatik modda da gösterilir.
    (23.976↔25, 24↔25) örtüşüyorsa kalan pencereler okunmaz, dublaj uzatılır ve kalan kayma yeniden ölçülür.
    Süre farkı tek başına hiçbir şey kanıtlamaz: logo/kurgu farkı da süre farkı verir ama kayma sabittir. Bu yüzden süre
    yalnızca ses kaymasına bakıldıktan sonra devreye girer; ilk iki pencere net bir tepe veriyorsa süre hiç dikkate alınmaz.
-3. 5 pencere bitti ve ses yetmediyse aynı pencerelerle **gömülü altyazı** denenir (her profilde ikinci plan olarak kalır).
-4. Hâlâ sonuç yoksa: süreler okunur, bilinen hız çiftiyse uzat + yeniden ölç; değilse **geniş profil**: 10 pencere × 20 sn
-   (aynı dublaj yoğunluk haritasından, yine ses önce, altyazı yedek).
-5. O da sonuç vermezse "elle ayarlayın" (mesajda süre farkı yazılır).
+3. 5 pencere bitti ve ses yetmediyse aynı pencerelerle **gömülü altyazı** denenir (ikinci plan).
+4. Hâlâ sonuç yoksa: süreler okunur, bilinen hız çiftiyse uzat + yeniden ölç.
+5. Değilse "elle ayarlayın" (mesajda süre farkı yazılır).
 
 Uzatılmış dublajın yeniden ölçümü de aynı akıştan geçer (süre kontrolü atlanır; sonuç gelmezse uzatma geri alınır).
 **Bilinen sınır:** 24 ↔ 23.976 (%0,1) oynatıcıda uzatılamayacak kadar küçüktür (Sonic %1'in altında kapanır); yalnızca
 "kayma sabit değil" denir ve gecikme şu anki konuma göre ayarlanır.
 **Maliyet:** yoğunluk taraması dublajdan ~14 × 12 sn okur (en çok 25 sn beklenir, olmazsa yerler yayılır); orijinalden
-yalnızca 5 × 15 sn = 75 sn ses okunur (geniş profilde 10 × 20 sn).
+yalnızca 5 × 15 sn = 75 sn ses okunur.
 
 **Birim testler:** `DubSyncPlanTest.kt` (aday yerleri, "ilk en erken yoğun / son en geç yoğun", okuma sırası, yoğunluk) ve
 `DubSyncAnalyzerTest.kt` içindeki `clearPeaksAreCountedPerWindow`.
@@ -134,7 +133,7 @@ yalnızca 5 × 15 sn = 75 sn ses okunur (geniş profilde 10 × 20 sn).
 ## Senkron arama aralığı
 Otomatik ölçüm dublajın orijinalden **±15 saniyeye kadar** kaymış olmasını yakalar (eskiden ±8 sn). Bunun için her
 pencerede dublaj sesi, orijinalden 15 sn önce başlayıp 15 sn sonra biten, toplam 45 sn'lik bir parça olarak okunur;
-orijinal taraf (ağır olan) pencere uzunluğunda (15 ya da 20 sn) kalır; dublaj tarafı bu durumda 45 ya da 50 sn okunur. Dublaj küçük bir ses dosyası olduğundan ek maliyet azdır.
+orijinal taraf (ağır olan) pencere uzunluğunda (15 sn) kalır; dublaj tarafı bu durumda 45 sn okunur. Dublaj küçük bir ses dosyası olduğundan ek maliyet azdır.
 Kayma sabit değilse (25 ↔ 23.976 fps gibi hız farkı) ölçüm yine güvenilir değil der.
 
 ## Hız farkı (kayma sabit değilse)

@@ -45,7 +45,7 @@ private const val AUTO_SYNC_SETTLE_MS = 10_000L
 private const val AUTO_SYNC_RETRY_DELAY_MS = 30_000L
 private const val SYNC_MIN_DURATION_MS = 8 * 60_000L
 
-// Where and how much is read (5 x 15 s first, 10 x 20 s when that gave nothing) is decided in
+// Where and how much is read (5 x 15 s) is decided in
 // [DubSyncPlan]: the stretches are taken from the places where the DUB is dense in music/effects.
 
 /**
@@ -208,12 +208,12 @@ internal fun PlayerRuntimeController.syncMemoryKey(audio: ExternalAudio): String
         audio.sourceId ?: audio.url.substringBefore('#').substringBefore('?')
     ).joinToString("|")
 
-
 /** [complete] = false: the read stopped early (timeout), a large part of the search range is missing. */
 private class DubRead(val capture: ProbeCapture?, val complete: Boolean)
 
 /** A dub window that is shorter than asked for by more than this is read again. */
 private const val DUB_SHORT_FRAMES = 100
+
 private class SyncOutcome(
     val result: DubSyncAnalyzer.Result,
     val windowsUsed: Int,
@@ -570,8 +570,8 @@ private fun PlayerRuntimeController.startDubSync(
             return pair
         }
 
-        // ---- pass 1: 5 x 15 s ----
-        var outcome = runPass(DubSyncPlan.FAST, earlyCheck = speedCheck)
+        // ---- the measurement: 5 x 15 s ----
+        val outcome = runPass(DubSyncPlan.FAST, earlyCheck = speedCheck)
         Log.i(DUB_SYNC_TAG, "done (${DubSyncPlan.FAST.label}): windows=${outcome.windowsUsed} elapsed=${outcome.elapsedMs}ms result=${outcome.result}")
 
         // The user may have switched stream or dub while we were measuring.
@@ -583,7 +583,7 @@ private fun PlayerRuntimeController.startDubSync(
             return@launch
         }
 
-        // ---- nothing from the audio or the subtitles: the lengths, then the wide profile ----
+        // ---- nothing from the audio or the subtitles: the lengths ----
         if (outcome.result is DubSyncAnalyzer.Result.Unreliable) {
             // A dub at another speed (25 fps vs 23.976 fps) drifts by minutes: far beyond what the windows can
             // see. The two lengths tell, and only now, so a good result costs nothing extra. When they differ by
@@ -596,25 +596,6 @@ private fun PlayerRuntimeController.startDubSync(
                     stretchAndResync(audio, known, dub, video)
                     return@launch
                 }
-            }
-            // No known speed pair: the same again, with more and longer stretches.
-            if (SystemClock.elapsedRealtime() - runStartedAt < DubSyncPlan.TOTAL_BUDGET_MS) {
-                // Shown in automatic runs too, so it is clear the measurement is still working.
-                Toast.makeText(
-                    context,
-                    "Sonuç çıkmadı, ${DubSyncPlan.WIDE.count} pencere × ${DubSyncPlan.WIDE.windowMs / 1000} sn ile yeniden deneniyor…",
-                    Toast.LENGTH_SHORT
-                ).show()
-                val wide = runPass(DubSyncPlan.WIDE, earlyCheck = false)
-                Log.i(DUB_SYNC_TAG, "done (${DubSyncPlan.WIDE.label}): windows=${wide.windowsUsed} elapsed=${wide.elapsedMs}ms result=${wide.result}")
-                if (currentStreamUrl != streamUrl || streamExternalAudios.none { it.url == audio.url }) return@launch
-                outcome = SyncOutcome(
-                    result = wide.result,
-                    windowsUsed = outcome.windowsUsed + wide.windowsUsed,
-                    elapsedMs = SystemClock.elapsedRealtime() - runStartedAt,
-                    earlyRatio = null,
-                    videoDurationMs = wide.videoDurationMs.takeIf { it > 0L } ?: outcome.videoDurationMs
-                )
             }
         }
         Log.i(DUB_SYNC_TAG, "done: windows=${outcome.windowsUsed} elapsed=${outcome.elapsedMs}ms result=${outcome.result}")
@@ -641,6 +622,7 @@ private fun PlayerRuntimeController.startDubSync(
             }
             return@launch
         }
+
         when (val r = outcome.result) {
             is DubSyncAnalyzer.Result.Ok -> {
                 val ignoreBelow = if (r.precise) SYNC_IGNORE_BELOW_MS else SYNC_IGNORE_BELOW_MS_COARSE

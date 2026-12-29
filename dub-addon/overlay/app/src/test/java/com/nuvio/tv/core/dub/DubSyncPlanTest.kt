@@ -12,21 +12,19 @@ class DubSyncPlanTest {
     private val min = 60_000L
 
     @Test
-    fun profilesAreFiveByFifteenThenTenByTwenty() {
+    fun theProfileIsFiveByFifteen() {
         assertEquals(5, DubSyncPlan.FAST.count)
         assertEquals(15_000L, DubSyncPlan.FAST.windowMs)
-        assertEquals(10, DubSyncPlan.WIDE.count)
-        assertEquals(20_000L, DubSyncPlan.WIDE.windowMs)
     }
 
     @Test
     fun candidatesDoNotOverlapAndStayInsideTheFilm() {
         for (duration in longArrayOf(8 * min, 20 * min, 95 * min, 180 * min)) {
             val c = DubSyncPlan.candidateStarts(duration)
-            assertTrue("$duration: ${c.size} candidates", c.size >= DubSyncPlan.WIDE.count)
+            assertTrue("$duration: ${c.size} candidates", c.size >= DubSyncPlan.FAST.count)
             assertTrue(c.size <= DubSyncPlan.CANDIDATE_COUNT)
             assertEquals(c, c.sorted())
-            val longest = maxOf(DubSyncPlan.FAST.windowMs, DubSyncPlan.WIDE.windowMs)
+            val longest = DubSyncPlan.FAST.windowMs
             for (i in 1 until c.size) assertTrue("overlap at $i", c[i] - c[i - 1] >= longest)
             assertTrue(c.first() >= 60_000L)
             assertTrue(c.last() + longest <= duration - 60_000L)
@@ -47,16 +45,6 @@ class DubSyncPlanTest {
         // All of them are dense places, none repeated.
         assertTrue(picked.all { p -> starts.indexOf(p) in dense })
         assertEquals(5, picked.toSet().size)
-    }
-
-    @Test
-    fun tenPlacesForTheWideProfile() {
-        val starts = (0 until 14).map { 100_000L + it * 100_000L }
-        val scores = starts.indices.map { (it % 5).toDouble() }
-        val picked = DubSyncPlan.select(starts, scores, DubSyncPlan.WIDE)
-        assertEquals(10, picked.size)
-        assertEquals(10, picked.toSet().size)
-        assertEquals(picked.min(), picked.sorted().first())
     }
 
     @Test

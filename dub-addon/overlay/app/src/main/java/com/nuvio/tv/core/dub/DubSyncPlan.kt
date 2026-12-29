@@ -9,9 +9,7 @@ import kotlin.math.roundToLong
 /**
  * Where the sync measurement reads, and how much. Android-free so it is unit tested on the JVM.
  *
- * Two profiles, tried in this order (the second only when the first gave no result):
- *  - [FAST]: 5 stretches of 15 s. The whole measurement should stay around a minute.
- *  - [WIDE]: 10 stretches of 20 s.
+ * One profile, [FAST]: 5 stretches of 15 s. The whole measurement should stay around a minute.
  *
  * The positions are not fixed fractions of the film. The dub is a small audio file, so it is
  * sampled at [candidateStarts] first and each sample gets a loudness-onset density ([onsetDensity]).
@@ -24,7 +22,6 @@ internal object DubSyncPlan {
     class Profile(val label: String, val windowMs: Long, val count: Int)
 
     val FAST = Profile("hızlı", windowMs = 15_000L, count = 5)
-    val WIDE = Profile("geniş", windowMs = 20_000L, count = 10)
 
     /** How many places of the film the dub is sampled at to find the dense ones. */
     const val CANDIDATE_COUNT = 14
@@ -45,11 +42,10 @@ internal object DubSyncPlan {
 
     /**
      * Start positions (film time, ms) the dub is sampled at: evenly spread over 10-88% of the film, far
-     * enough apart that the stretches of the longest profile never overlap. Fewer on a short film;
-     * never fewer than the biggest profile needs.
+     * enough apart that the measured stretches never overlap. Fewer on a short film.
      */
     fun candidateStarts(durationMs: Long): List<Long> {
-        val win = max(FAST.windowMs, WIDE.windowMs)
+        val win = FAST.windowMs
         val hi = max(MIN_START_MS, durationMs - END_MARGIN_MS - win)
         val lo = min(max((durationMs * SPAN_LOW).toLong(), MIN_START_MS), hi)
         val top = min(max((durationMs * SPAN_HIGH).toLong() - win, lo), hi)
@@ -150,7 +146,4 @@ internal object DubSyncPlan {
 
     /** The reading of the FAST profile that is allowed to take this long before the analysis uses what it has. */
     const val FAST_BUDGET_MS = 60_000L
-
-    /** Hard stop for a whole run (both profiles and the follow-up measurement are separate runs). */
-    const val TOTAL_BUDGET_MS = 150_000L
 }
