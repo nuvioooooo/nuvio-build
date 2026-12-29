@@ -26,49 +26,12 @@ while IFS= read -r -d '' f; do
 done < <(find "$ADDON/overlay" -type f -print0)
 echo "overlay: $(find "$ADDON/overlay" -type f | wc -l) yeni dosya eklendi"
 
-# --- 2) Mevcut dosyalardaki küçük değişiklikler (patch, 3-way) ------------------------
-failed=0
-for p in "$ADDON"/patches/*.patch; do
-  if git apply --3way "$p" >/dev/null 2>&1; then
-    echo "patch OK   $(basename "$p")"
-  else
-    echo "::error::patch ÇAKIŞTI  $(basename "$p")"
-    failed=1
-  fi
-done
-if [ "$failed" -ne 0 ] || grep -rIl --include='*.kt' -E '^(<<<<<<<|>>>>>>>) ' app/src >/dev/null 2>&1; then
-  echo "::error::Eklenti yamaları güncel Nuvio koduyla birleşemedi. Elle çözüm gerekli."
-  git diff --name-only --diff-filter=U || true
+# --- 2) Mevcut dosyalardaki küçük KANCALAR + sınıf sonuna eklenen üyeler ---------------
+#     (satır numarasına bağlı değil; her kanca fonksiyon/sınıf adıyla kapsamlanır, bkz. scripts/apply-hooks.py)
+if ! python3 -I "$ADDON/scripts/apply-hooks.py" "$ADDON"; then
+  echo "::error::Eklenti kancaları güncel Nuvio koduyla birleşemedi. Elle çözüm gerekli (bkz. dub-addon/README.md)."
   exit 2
 fi
-
-# --- 2b) Zaman uzatma bağlantıları: tek satırlık değişiklikler, satır numarasına bağlı olmasın diye
-#         yama yerine tam metin değişimiyle yapılır (upstream o satırı değiştirirse net hata verir).
-python3 - <<'PYEOF'
-import sys
-P = "app/src/main/java/com/nuvio/tv/ui/screens/player/"
-edits = [
-  (P + "PlayerMediaSourceFactory.kt",
-   "        val audioSources = externalAudios.mapNotNull { createExternalAudioSource(context, it) }\n",
-   "        // Bir dublaj başka hızdaysa (25 fps PAL / 23.976 fps film) film zamanına çevrilir; sesi\n"
-   "        // DubStretchAudioSink uzatır. Normal dublaja dokunulmaz.\n"
-   "        val audioSources = externalAudios.mapNotNull { audio ->\n"
-   "            createExternalAudioSource(context, audio)\n"
-   "                ?.let { DubStretchMediaSource.wrapIfNeeded(it, audio.stretchRatio) }\n"
-   "        }\n"),
-  (P + "PlayerRuntimeControllerInitialization.kt",
-   "        val baseAudioSink = builder.build()\n",
-   "        // Başka hızda yapılmış dublajı uzatır; diğer tüm sesler olduğu gibi geçer.\n"
-   "        val baseAudioSink = DubStretchAudioSink(builder.build())\n"),
-]
-for path, old, new in edits:
-    s = open(path, encoding="utf-8").read()
-    if s.count(old) != 1:
-        print("::error::zaman uzatma bağlantısı yerleştirilemedi (%d eşleşme): %s" % (s.count(old), path))
-        sys.exit(6)
-    open(path, "w", encoding="utf-8").write(s.replace(old, new))
-print("zaman uzatma bağlantıları yerleştirildi")
-PYEOF
 
 # --- 3) Güncelleyiciyi bu forka yönlendir + sürüm numarası ----------------------------
 GRADLE=app/build.gradle.kts

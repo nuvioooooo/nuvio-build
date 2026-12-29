@@ -3,25 +3,33 @@ package com.nuvio.tv.ui.screens.player
 import com.nuvio.tv.domain.model.ExternalAudio
 
 /**
- * One-shot external audio tracks (e.g. dubbed audio) for the stream that is about to play.
- * Keyed by playback URL so a leftover list cannot attach to a different stream.
- * Mirrors [StreamSidecarSubtitles].
+ * Harici ses (ör. dublaj) kayıt defteri. Eklenti çalıştırıcısı bir bağlantı için dublajları
+ * oynatma URL'siyle kaydeder; oynatıcı aynı URL ile geri okur. Böylece Stream / LocalScraperResult
+ * gibi Nuvio veri sınıflarına alan eklemek gerekmez. Yalnızca bellekte, en son 64 URL tutulur.
  */
 internal object StreamSidecarAudio {
-    @Volatile
-    private var playbackUrl: String? = null
+    private const val MAX_ENTRIES = 64
 
-    @Volatile
-    private var audios: List<ExternalAudio> = emptyList()
-
-    fun set(url: String?, audios: List<ExternalAudio>) {
-        val playbackUrl = url?.takeIf { it.isNotBlank() }
-        this.playbackUrl = playbackUrl
-        this.audios = if (playbackUrl == null) emptyList() else audios
+    private val registry = object : LinkedHashMap<String, List<ExternalAudio>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<ExternalAudio>>?): Boolean =
+            size > MAX_ENTRIES
     }
 
+    // "#.m3u8" gibi ipuçları anahtara karışmasın.
+    private fun key(url: String): String = url.substringBefore('#')
+
+    fun register(url: String?, audios: List<ExternalAudio>) {
+        val u = url?.takeIf { it.isNotBlank() } ?: return
+        synchronized(registry) {
+            if (audios.isEmpty()) registry.remove(key(u)) else registry[key(u)] = audios
+        }
+    }
+
+    /** Eski API ile uyumluluk. */
+    fun set(url: String?, audios: List<ExternalAudio>) = register(url, audios)
+
     fun forUrl(url: String): List<ExternalAudio> {
-        val storedUrl = playbackUrl ?: return emptyList()
-        return if (storedUrl == url) audios else emptyList()
+        if (url.isBlank()) return emptyList()
+        return synchronized(registry) { registry[key(url)].orEmpty() }
     }
 }
