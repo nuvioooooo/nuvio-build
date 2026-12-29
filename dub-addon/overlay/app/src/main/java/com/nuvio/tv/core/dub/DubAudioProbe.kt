@@ -22,6 +22,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.exoplayer.source.MediaSource
 import kotlinx.coroutines.CompletableDeferred
@@ -106,11 +107,26 @@ internal object DubAudioProbe {
                         context: Context,
                         enableFloatOutput: Boolean,
                         enableAudioOutputPlaybackParams: Boolean
-                    ): AudioSink? = DefaultAudioSink.Builder(context)
-                        // PCM only: pass-through (AC3/EAC3 to HDMI) would bypass the processor.
-                        .setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
-                        .setAudioProcessors(arrayOf<AudioProcessor>(tee))
-                        .build()
+                    ): AudioSink? = object : ForwardingAudioSink(
+                        DefaultAudioSink.Builder(context)
+                            // PCM only: pass-through (AC3/EAC3 to HDMI) would bypass the processor.
+                            .setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
+                            .setAudioProcessors(arrayOf<AudioProcessor>(tee))
+                            .build()
+                    ) {
+                        // Only a flush from the renderer (seek, track switch) starts the recording over.
+                        // The sink also flushes its processors on its own when the time stamps jump by
+                        // more than 200 ms; that must not move the start of the window.
+                        override fun flush() {
+                            sink.restart()
+                            super.flush()
+                        }
+
+                        override fun reset() {
+                            sink.restart()
+                            super.reset()
+                        }
+                    }
                 }
                 // Small look-ahead: everything buffered beyond the window is wasted download.
                 val loadControl = DefaultLoadControl.Builder()
@@ -446,7 +462,11 @@ internal object DubAudioProbe {
         private var count = 0
         private var channels = 0
         private var encoding = C.ENCODING_INVALID
-        private var samplesPerFrame = 0
+        private var sampleRate = 0
+        private var samplesPerFrame = 0.0
+        /** Fraction of a sample owed to the next frame (22050 Hz has 220.5 samples in 10 ms). */
+        private var carry = 0.0
+        private var restartPending = true
         private val acc = DoubleArray(ProbeCapture.BAND_COUNT)
         private var inFrame = 0
         private var filters: Array<BandFilter> = emptyArray()
@@ -459,19 +479,34 @@ internal object DubAudioProbe {
         var unsupported = false
             private set
 
-        /** Called on every (re)configuration and seek: whatever follows starts a fresh stretch. */
+        /** The player seeks or switches tracks: whatever follows starts a fresh stretch. */
+        fun restart() {
+            synchronized(lock) {
+                java.util.Arrays.fill(acc, 0.0)
+                inFrame = 0
+                carry = 0.0
+                count = 0
+                isFull = false
+                restartPending = true
+            }
+        }
+
+        /**
+         * Called on every (re)configuration of the processor. It does NOT drop what was recorded (see
+         * [restart]); the filters are rebuilt only after a restart or when the format changed.
+         */
         override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
             synchronized(lock) {
+                val changed = sampleRateHz != sampleRate || channelCount != channels || encoding != this.encoding
+                if (!changed && !restartPending) return
+                restartPending = false
+                this.sampleRate = sampleRateHz
                 this.channels = channelCount
                 this.encoding = encoding
-                this.samplesPerFrame = sampleRateHz * DubSyncAnalyzer.FRAME_MS / 1000
+                this.samplesPerFrame = sampleRateHz * DubSyncAnalyzer.FRAME_MS / 1000.0
                 // The top band edge (3.4 kHz) needs a sample rate that leaves room above it.
                 this.unsupported = (encoding != C.ENCODING_PCM_16BIT && encoding != C.ENCODING_PCM_FLOAT) ||
                     sampleRateHz < 16_000
-                java.util.Arrays.fill(acc, 0.0)
-                this.inFrame = 0
-                this.count = 0
-                this.isFull = false
                 if (!unsupported) {
                     val fs = sampleRateHz.toDouble()
                     fun lp(f: Double) = Biquad.lowPass(fs, f)
@@ -490,7 +525,7 @@ internal object DubAudioProbe {
         override fun handleBuffer(buffer: ByteBuffer) {
             var justFilled = false
             synchronized(lock) {
-                if (isFull || unsupported || channels <= 0 || samplesPerFrame <= 0 || filters.isEmpty()) return
+                if (isFull || unsupported || channels <= 0 || samplesPerFrame <= 0.0 || filters.isEmpty()) return
                 val b = buffer.order(ByteOrder.nativeOrder())
                 val bytesPerSample = if (encoding == C.ENCODING_PCM_FLOAT) 4 else 2
                 val frameBytes = bytesPerSample * channels
@@ -506,7 +541,8 @@ internal object DubAudioProbe {
                         val y = filters[i].process(mono)
                         acc[i + 1] += y * y
                     }
-                    if (++inFrame >= samplesPerFrame) {
+                    if (++inFrame + carry >= samplesPerFrame) {
+                        carry += inFrame - samplesPerFrame
                         for (k in acc.indices) {
                             energy[k][count] = (acc[k] / inFrame).toFloat()
                             acc[k] = 0.0

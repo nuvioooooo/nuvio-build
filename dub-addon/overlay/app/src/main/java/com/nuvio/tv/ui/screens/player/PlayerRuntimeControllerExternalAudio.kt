@@ -166,6 +166,7 @@ internal fun PlayerRuntimeController.attachExternalAudios(audios: List<ExternalA
             .setOverrideForType(TrackSelectionOverride(pick.first.mediaTrackGroup, pick.second))
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
             .build()
+        followDubSelection(chosen)
         chosen.audioDelayMs?.let { applyDubAudioDelay(it, chosen.lang) }
         maybeAutoSyncDub(chosen)
         finish()
@@ -221,6 +222,8 @@ private fun PlayerRuntimeController.applyDubAudioDelay(delayMs: Int, lang: Strin
     audioDelayParts = parts.withStream(parts.streamMs + delayMs, lang)
     syncStreamDelayWithSelectedTracks(forceApply = true)
     Log.i(EXTERNAL_AUDIO_TAG, "Dub audio delay applied: ${delayMs}ms (total ${audioDelayParts.totalMs}ms)")
+    // Subtitles follow the dub: same value as the audio delay.
+    mirrorAudioDelayToSubtitle()
 }
 
 private fun audioIdentity(audio: ExternalAudio): String =
