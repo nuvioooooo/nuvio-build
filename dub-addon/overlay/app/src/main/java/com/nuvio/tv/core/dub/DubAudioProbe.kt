@@ -79,7 +79,8 @@ internal object DubAudioProbe {
         startMs: Long,
         lengthMs: Long,
         withCues: Boolean = false,
-        timeoutMs: Long = 30_000L
+        timeoutMs: Long = 30_000L,
+        onFailure: (String) -> Unit = {}
     ): ProbeCapture? {
         val targetFrames = (lengthMs / DubSyncAnalyzer.FRAME_MS).toInt()
         val endMs = startMs + lengthMs
@@ -184,6 +185,7 @@ internal object DubAudioProbe {
                 p.addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
                         Log.w(PROBE_TAG, "probe error: ${error.errorCodeName}")
+                        onFailure("oynatıcı hatası: ${error.errorCodeName}")
                         done.complete(false)
                     }
 
@@ -216,7 +218,9 @@ internal object DubAudioProbe {
                 }
             }
 
-            val ok = withTimeoutOrNull(timeoutMs) { done.await() } ?: false
+            val waited = withTimeoutOrNull(timeoutMs) { done.await() }
+            if (waited == null) onFailure("zaman aşımı (${timeoutMs / 1000} sn)")
+            val ok = waited ?: false
             val sourceDurationMs = withContext(Dispatchers.Main) {
                 player?.duration?.takeIf { it != C.TIME_UNSET && it > 0L } ?: -1L
             }
@@ -229,12 +233,15 @@ internal object DubAudioProbe {
                     "audioFrames=${bands?.get(0)?.size} audioUnsupported=${sink.unsupported} " +
                     "subtitleTrack=${cues?.trackChosen}"
             )
-            if (bands == null && cueArray == null) null
-            else ProbeCapture(bands, cueArray, bands?.get(0)?.size ?: targetFrames, sourceDurationMs)
+            if (bands == null && cueArray == null) {
+                onFailure(if (sink.unsupported) "ses kodu çözülemedi" else "ses verisi gelmedi")
+                null
+            } else ProbeCapture(bands, cueArray, bands?.get(0)?.size ?: targetFrames, sourceDurationMs)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(PROBE_TAG, "probe failed: ${e.message}")
+            onFailure("okuma hatası: ${e.javaClass.simpleName}")
             null
         } finally {
             withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
