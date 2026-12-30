@@ -222,7 +222,9 @@ private class SyncOutcome(
     /** Set when the first window already showed a known speed difference: the rest was skipped. */
     val earlyRatio: Double? = null,
     /** Length of the video file as the probes saw it (ms), -1 unknown. */
-    val videoDurationMs: Long = -1L
+    val videoDurationMs: Long = -1L,
+    /** Why the windows could not be read (only shown when none was measured). */
+    val failures: List<String> = emptyList()
 )
 
 /** Stretches the dub by [known] and measures what is left (a plain constant shift again). */
@@ -377,11 +379,16 @@ private fun PlayerRuntimeController.startDubSync(
                 // Reading order; a stretch that could not be read is appended once more at the end.
                 val queue = ArrayList(starts)
                 val retried = HashSet<Long>()
+                // Why a window could not be read; shown when no window at all could be measured.
+                val failures = java.util.concurrent.ConcurrentLinkedQueue<String>()
                 fun dubWindow(i: Int): Deferred<DubRead> = dubJobs.getOrPut(i) {
                     val start = queue[i]
                     async {
                         val source = mediaSourceFactory.createExternalAudioSource(context, audio)
-                        if (source == null) DubRead(null, false)
+                        if (source == null) {
+                            failures.add("dublaj kaynağı açılamadı")
+                            DubRead(null, false)
+                        }
                         else {
                             val filmLengthMs = winMs + 2 * SYNC_DUB_MARGIN_MS
                             val dubLengthMs = DubStretch.dubLengthMs(filmLengthMs, stretch)
@@ -390,7 +397,8 @@ private fun PlayerRuntimeController.startDubSync(
                                 source,
                                 DubStretch.dubStartMs(start - SYNC_DUB_MARGIN_MS, stretch),
                                 dubLengthMs,
-                                timeoutMs = SYNC_DUB_TIMEOUT_MS
+                                timeoutMs = SYNC_DUB_TIMEOUT_MS,
+                                onFailure = { failures.add("dublaj: $it") }
                             )
                             DubRead(
                                 raw?.let { DubStretch.toFilmTime(it, stretch, (filmLengthMs / DubSyncAnalyzer.FRAME_MS).toInt()) },
@@ -434,7 +442,8 @@ private fun PlayerRuntimeController.startDubSync(
                             startMs = start,
                             lengthMs = winMs,
                             withCues = true,
-                            timeoutMs = SYNC_WINDOW_TIMEOUT_MS
+                            timeoutMs = SYNC_WINDOW_TIMEOUT_MS,
+                            onFailure = { failures.add("orijinal: $it") }
                         )
                     }
                     dubWindow(i)
@@ -445,6 +454,7 @@ private fun PlayerRuntimeController.startDubSync(
                     val read = dubWindow(i).await()
                     dubJobs.remove(i)
                     val d = read.capture
+                    if (d != null && !read.complete) failures.add("dublaj tam okunamadı")
 
                     // A slow or dropped connection is the usual reason for a missing window, and with only
                     // five of them each one counts: it gets a second chance after the others.
@@ -537,6 +547,7 @@ private fun PlayerRuntimeController.startDubSync(
                 SyncOutcome(
                     result = best ?: last,
                     windowsUsed = windows.size,
+                    failures = failures.distinct(),
                     elapsedMs = SystemClock.elapsedRealtime() - runStartedAt,
                     earlyRatio = earlyRatio,
                     videoDurationMs = videoDurationMs
@@ -697,7 +708,9 @@ private fun PlayerRuntimeController.startDubSync(
                 ).show()
             }
             is DubSyncAnalyzer.Result.Unreliable -> {
-                val reason = if (outcome.windowsUsed == 0) "kaynak okunamadı" else r.reason
+                val reason = if (outcome.windowsUsed == 0) {
+                    "kaynak okunamadı: " + outcome.failures.ifEmpty { listOf("neden kaydedilmedi") }.joinToString("; ")
+                } else r.reason
                 Log.i(DUB_SYNC_TAG, "unreliable: $reason")
                 if (autoStretched) {
                     // The stretch did not make the dub measurable: do not leave a guess playing.
@@ -710,7 +723,7 @@ private fun PlayerRuntimeController.startDubSync(
                 if (silent && !autoRetried) {
                     Toast.makeText(
                         context,
-                        "Sonuç çıkmadı, ${AUTO_SYNC_RETRY_DELAY_MS / 1000} sn sonra yeniden denenecek…",
+                        "Sonuç çıkmadı ($reason), ${AUTO_SYNC_RETRY_DELAY_MS / 1000} sn sonra yeniden denenecek…",
                         Toast.LENGTH_LONG
                     ).show()
                     scope.launch {
